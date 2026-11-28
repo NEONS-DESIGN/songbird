@@ -60,8 +60,8 @@ tokio-websockets = { optional = true, version = "0.13", features = [
 ] }
 tokio-util = { features = ["io"], optional = true, version = "0.7" }
 tracing = { version = "0.1", features = ["log"] }
-twilight-gateway = { default-features = false, optional = true, version = ">= 0.16.0, <= 0.17" }
-twilight-model = { default-features = false, optional = true, version = ">= 0.16.0, <= 0.17" }
+twilight-gateway = { default-features = false, optional = true, version = "0.18" }
+twilight-model = { default-features = false, optional = true, version = "0.18" }
 typenum = { optional = true, version = "1.20" }
 url = { optional = true, version = "2" }
 uuid = { features = ["v4"], optional = true, version = "1" }
