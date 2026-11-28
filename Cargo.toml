@@ -23,7 +23,7 @@ bytes = { optional = true, version = "1" }
 chacha20poly1305 = { optional = true, version = "0.11" }
 crypto-common = { optional = true, version = "0.2" }
 dashmap = { optional = true, version = "6.2" }
-davey = { optional = true, version = "0.1.2" }
+davey = { git = "https://github.com/NEONS-DESIGN/davey", rev = "e5189743a7959e32639b6b6f06c0e8c99c026907", optional = true }
 discortp = { default-features = false, features = [
     "discord",
     "pnet",
