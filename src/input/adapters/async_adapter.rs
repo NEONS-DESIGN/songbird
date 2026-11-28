@@ -114,6 +114,12 @@ impl AsyncAdapterSink {
                     pause_buf_moves = true;
                     drop(self.resp_tx.send_async(AdapterResponse::SeekClear).await);
                     seek_res = Some(self.stream.seek(pos).await);
+                    // Local patch: bytes read before the seek must not reach the reader.
+                    read_region = 0..0;
+                    hit_end = false;
+                    if let Some(Ok(offset)) = seek_res.as_ref() {
+                        seen_bytes = *offset;
+                    }
                 },
                 AdapterRequest::SeekCleared => {
                     if let Some(res) = seek_res.take() {
