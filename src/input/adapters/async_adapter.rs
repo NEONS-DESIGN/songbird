@@ -297,7 +297,13 @@ impl Seek for AsyncAdapterStream {
         _ = self.req_tx.send(AdapterRequest::SeekCleared);
 
         match self.handle_messages(Operation::Seek) {
-            Some(AdapterResponse::SeekResult(a)) => a,
+            Some(AdapterResponse::SeekResult(a)) => {
+                // Local patch: a stale ReadZero sent before the seek may have been
+                // handled while waiting above and set `finalised`. The async half
+                // reads again from the new position, so the end is not reached yet.
+                self.finalised.store(false, Ordering::Relaxed);
+                a
+            },
             None => self.check_dropped().map(|()| unreachable!()),
             _ => unreachable!(),
         }
