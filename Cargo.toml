@@ -72,6 +72,8 @@ enum-map = "3"
 byteorder = "1"
 criterion = "0.8"
 ntest = "0.10.0"
+# 試験の中だけ reqwest に暗号プロバイダを持たせる (本体の rustls 機能は rustls-no-provider のため)。依存先の dev-dependencies は利用側のビルドに入らない
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 symphonia = { version = "0.6", features = ["aac", "isomp4", "mp3"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "test-util"] }
 
