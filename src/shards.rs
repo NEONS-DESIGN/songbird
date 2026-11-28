@@ -4,7 +4,6 @@ use crate::{error::JoinResult, id::*};
 use async_trait::async_trait;
 #[cfg(feature = "serenity")]
 use dashmap::DashMap;
-use derivative::Derivative;
 #[cfg(feature = "serenity")]
 use futures::channel::mpsc::{TrySendError, UnboundedSender as Sender};
 #[cfg(feature = "serenity")]
@@ -53,8 +52,6 @@ impl TwilightMap {
     }
 }
 
-#[derive(Derivative)]
-#[derivative(Debug)]
 #[non_exhaustive]
 /// Source of individual shard connection handles.
 pub enum Sharder {
@@ -65,7 +62,20 @@ pub enum Sharder {
     /// Twilight-specific wrapper for a map of command senders.
     Twilight(Arc<TwilightMap>),
     /// A generic shard handle source.
-    Generic(#[derivative(Debug = "ignore")] Arc<dyn GenericSharder + Send + Sync>),
+    Generic(Arc<dyn GenericSharder + Send + Sync>),
+}
+
+// The generic handle does not implement `Debug`, so only its variant name is printed.
+impl std::fmt::Debug for Sharder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(feature = "serenity")]
+            Self::Serenity(sharder) => f.debug_tuple("Serenity").field(sharder).finish(),
+            #[cfg(feature = "twilight")]
+            Self::Twilight(map) => f.debug_tuple("Twilight").field(map).finish(),
+            Self::Generic(_) => f.write_str("Generic"),
+        }
+    }
 }
 
 /// Trait for a generic shard cluster or other handle source.
@@ -144,8 +154,7 @@ impl SerenitySharder {
     }
 }
 
-#[derive(Derivative, Clone)]
-#[derivative(Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 /// A reference to an individual websocket connection.
 pub enum Shard {
@@ -156,7 +165,22 @@ pub enum Shard {
     /// Handle to a map of twilight command senders.
     Twilight(Arc<TwilightMap>, u32),
     /// Handle to a generic shard instance.
-    Generic(#[derivative(Debug = "ignore")] Arc<dyn VoiceUpdate + Send + Sync>),
+    Generic(Arc<dyn VoiceUpdate + Send + Sync>),
+}
+
+// The generic handle does not implement `Debug`, so only its variant name is printed.
+impl std::fmt::Debug for Shard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(feature = "serenity")]
+            Self::Serenity(handle) => f.debug_tuple("Serenity").field(handle).finish(),
+            #[cfg(feature = "twilight")]
+            Self::Twilight(map, shard_id) => {
+                f.debug_tuple("Twilight").field(map).field(shard_id).finish()
+            },
+            Self::Generic(_) => f.write_str("Generic"),
+        }
+    }
 }
 
 #[async_trait]

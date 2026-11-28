@@ -22,14 +22,12 @@ use crate::driver::SchedulerConfig;
 #[cfg(feature = "driver")]
 use symphonia::core::{codecs::registry::CodecRegistry, formats::probe::Probe};
 
-use derivative::Derivative;
 #[cfg(all(feature = "driver", feature = "receive"))]
 use std::num::NonZeroU8;
 use std::time::Duration;
 
 /// Configuration for drivers and calls.
-#[derive(Clone, Derivative)]
-#[derivative(Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
     #[cfg(feature = "driver")]
@@ -158,7 +156,6 @@ pub struct Config {
     pub driver_timeout: Option<FloatDuration>,
 
     #[cfg(feature = "driver")]
-    #[derivative(Debug = "ignore")]
     /// Registry of the inner codecs supported by the driver, adding opus2-based
     /// Opus codec support to all of Symphonia's default codecs.
     ///
@@ -166,7 +163,6 @@ pub struct Config {
     pub codec_registry: &'static CodecRegistry,
 
     #[cfg(feature = "driver")]
-    #[derivative(Debug = "ignore")]
     /// Registry of the muxers and container formats supported by the driver.
     ///
     /// Defaults to [`get_probe`], which includes all of Symphonia's default format handlers
@@ -202,6 +198,34 @@ pub struct Config {
     #[cfg(test)]
     /// If set, skip connection and encryption steps.
     pub(crate) override_connection: Option<OutputMode>,
+}
+
+// `codec_registry` and `format_registry` do not implement `Debug`, so they are left out.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("Config");
+        #[cfg(feature = "driver")]
+        out.field("crypto_mode", &self.crypto_mode);
+        #[cfg(all(feature = "driver", feature = "receive"))]
+        out.field("decode_mode", &self.decode_mode)
+            .field("decode_state_timeout", &self.decode_state_timeout)
+            .field("playout_buffer_length", &self.playout_buffer_length)
+            .field("playout_spike_length", &self.playout_spike_length);
+        #[cfg(feature = "gateway")]
+        out.field("gateway_timeout", &self.gateway_timeout);
+        #[cfg(feature = "driver")]
+        out.field("mix_mode", &self.mix_mode)
+            .field("preallocated_tracks", &self.preallocated_tracks)
+            .field("driver_retry", &self.driver_retry)
+            .field("use_softclip", &self.use_softclip)
+            .field("driver_timeout", &self.driver_timeout)
+            .field("disposer", &self.disposer)
+            .field("scheduler", &self.scheduler);
+        #[cfg(all(feature = "driver", test))]
+        out.field("tick_style", &self.tick_style)
+            .field("override_connection", &self.override_connection);
+        out.finish_non_exhaustive()
+    }
 }
 
 impl Default for Config {
