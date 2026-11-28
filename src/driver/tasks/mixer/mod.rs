@@ -630,7 +630,9 @@ impl Mixer {
             )?,
         };
 
-        if conn.dave_protocol_version.load(Ordering::Relaxed) != 0 {
+        let dave_version = conn.dave_protocol_version.load(Ordering::Relaxed);
+        let mut dave_encrypted = false;
+        if dave_version != 0 {
             if let Some(ref mut dave_session) = *conn.dave_session.write().unwrap() {
                 if dave_session.is_ready() {
                     let encrypted = dave_session
@@ -642,9 +644,13 @@ impl Mixer {
 
                     payload[first_payload_byte..first_payload_byte + payload_len]
                         .copy_from_slice(&encrypted);
+                    dave_encrypted = true;
                 }
             }
         }
+        self.interconnect
+            .dave_tx_stats
+            .record(dave_version, dave_encrypted);
 
         let final_payload_size = conn
             .crypto_state

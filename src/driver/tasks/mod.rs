@@ -25,15 +25,27 @@ use message::*;
 use tokio::{spawn, time::sleep as tsleep};
 use tracing::{debug, instrument, trace};
 
-pub(crate) fn start(config: Config, rx: Receiver<CoreMessage>, tx: Sender<CoreMessage>) {
+use super::dave_stats::DaveTxStats;
+use std::sync::Arc;
+
+pub(crate) fn start(
+    config: Config,
+    rx: Receiver<CoreMessage>,
+    tx: Sender<CoreMessage>,
+    dave_tx_stats: Arc<DaveTxStats>,
+) {
     spawn(async move {
         trace!("Driver started.");
-        runner(config, rx, tx).await;
+        runner(config, rx, tx, dave_tx_stats).await;
         trace!("Driver finished.");
     });
 }
 
-fn start_internals(core: Sender<CoreMessage>, config: &Config) -> Interconnect {
+fn start_internals(
+    core: Sender<CoreMessage>,
+    config: &Config,
+    dave_tx_stats: Arc<DaveTxStats>,
+) -> Interconnect {
     let (evt_tx, evt_rx) = flume::unbounded();
     let (mix_tx, mix_rx) = flume::unbounded();
 
@@ -47,17 +59,23 @@ fn start_internals(core: Sender<CoreMessage>, config: &Config) -> Interconnect {
         core,
         events: evt_tx,
         mixer: mix_tx,
+        dave_tx_stats,
     };
 
     config.get_scheduler().new_mixer(config, ic.clone(), mix_rx);
     ic
 }
 
-#[instrument(skip(rx, tx))]
-async fn runner(mut config: Config, rx: Receiver<CoreMessage>, tx: Sender<CoreMessage>) {
+#[instrument(skip(rx, tx, dave_tx_stats))]
+async fn runner(
+    mut config: Config,
+    rx: Receiver<CoreMessage>,
+    tx: Sender<CoreMessage>,
+    dave_tx_stats: Arc<DaveTxStats>,
+) {
     let mut next_config: Option<Config> = None;
     let mut connection: Option<Connection> = None;
-    let mut interconnect = start_internals(tx, &config);
+    let mut interconnect = start_internals(tx, &config, dave_tx_stats);
     let mut retrying = None;
     let mut attempt_idx = 0;
 

@@ -53,6 +53,7 @@ impl Mixer {
             core: core_tx,
             events: event_tx,
             mixer: mix_tx,
+            dave_tx_stats: Default::default(),
         };
 
         // Scheduler must be created from a Tokio context...

@@ -12,7 +12,9 @@ mod ws;
 pub use self::udp_rx::*;
 pub use self::{core::*, disposal::*, events::*, mixer::*, ws::*};
 
+use crate::driver::dave_stats::DaveTxStats;
 use flume::Sender;
+use std::sync::Arc;
 use tokio::spawn;
 use tracing::trace;
 
@@ -21,6 +23,7 @@ pub struct Interconnect {
     pub core: Sender<CoreMessage>,
     pub events: Sender<EventMessage>,
     pub mixer: Sender<MixerMessage>,
+    pub(crate) dave_tx_stats: Arc<DaveTxStats>,
 }
 
 impl Interconnect {

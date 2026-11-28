@@ -69,6 +69,11 @@ pub use tasks::disposal::DisposalThread;
 use tasks::message::CoreMessage;
 use tracing::instrument;
 
+mod dave_stats;
+use dave_stats::DaveTxStats;
+pub use dave_stats::DaveTxSnapshot;
+use std::sync::Arc;
+
 /// The control object for a Discord voice connection, handling connection,
 /// mixing, encoding, en/decryption, and event generation.
 ///
@@ -79,6 +84,7 @@ pub struct Driver {
     config: Config,
     self_mute: bool,
     sender: Sender<CoreMessage>,
+    dave_tx_stats: Arc<DaveTxStats>,
     // Making this an Option is an abhorrent hack to coerce the borrow checker
     // into letting us have an &TrackQueue at the same time as an &mut Driver.
     // This is probably preferable to cloning the driver: Arc<...> should be nonzero
@@ -89,33 +95,41 @@ pub struct Driver {
 }
 
 impl Driver {
+    /// Returns counters describing how outgoing frames were protected by DAVE.
+    #[must_use]
+    pub fn dave_tx_stats(&self) -> DaveTxSnapshot {
+        self.dave_tx_stats.snapshot()
+    }
+
     /// Creates a new voice driver.
     ///
     /// This will create the core voice tasks in the background.
     #[inline]
     #[must_use]
     pub fn new(config: Config) -> Self {
-        let sender = Self::start_inner(config.clone());
+        let dave_tx_stats = Arc::new(DaveTxStats::default());
+        let sender = Self::start_inner(config.clone(), dave_tx_stats.clone());
 
         Driver {
             config,
             self_mute: false,
             sender,
+            dave_tx_stats,
             #[cfg(feature = "builtin-queue")]
             queue: Some(TrackQueue::default()),
         }
     }
 
-    fn start_inner(config: Config) -> Sender<CoreMessage> {
+    fn start_inner(config: Config, dave_tx_stats: Arc<DaveTxStats>) -> Sender<CoreMessage> {
         let (tx, rx) = flume::unbounded();
 
-        tasks::start(config, rx, tx.clone());
+        tasks::start(config, rx, tx.clone(), dave_tx_stats);
 
         tx
     }
 
     fn restart_inner(&mut self) {
-        self.sender = Self::start_inner(self.config.clone());
+        self.sender = Self::start_inner(self.config.clone(), self.dave_tx_stats.clone());
 
         self.mute(self.self_mute);
     }
