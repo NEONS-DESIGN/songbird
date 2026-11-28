@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     constants::*,
-    driver::{CryptoMode, MixMode},
+    driver::{dave_stats::FrameOutcome, CryptoMode, MixMode},
     events::EventStore,
     input::{Input, Parsed},
     tracks::{Action, LoopState, PlayError, PlayMode, TrackCommand, TrackHandle, TrackState, View},
@@ -45,7 +45,7 @@ use symphonia::core::{
     units::Time,
 };
 use tokio::runtime::Handle;
-use tracing::error;
+use tracing::{error, warn};
 
 #[cfg(test)]
 use crate::driver::test_config::{OutputMessage, OutputMode};
@@ -630,27 +630,43 @@ impl Mixer {
             )?,
         };
 
+        // While DAVE is active, a frame is only sent once it can be end-to-end encrypted:
+        // receiving clients discard unencrypted frames, and the voice server should not get them.
         let dave_version = conn.dave_protocol_version.load(Ordering::Relaxed);
-        let mut dave_encrypted = false;
-        if dave_version != 0 {
-            if let Some(ref mut dave_session) = *conn.dave_session.write().unwrap() {
-                if dave_session.is_ready() {
-                    let encrypted = dave_session
-                        .encrypt_opus(
-                            &payload[first_payload_byte..first_payload_byte + payload_len],
-                        )?
-                        .into_owned();
-                    payload_len = encrypted.len();
+        let outcome = if dave_version == 0 {
+            FrameOutcome::Plaintext
+        } else {
+            match conn.dave_session.write().unwrap().as_mut() {
+                Some(dave_session) if dave_session.can_encrypt() => {
+                    match dave_session.encrypt_opus(
+                        &payload[first_payload_byte..first_payload_byte + payload_len],
+                    ) {
+                        Ok(encrypted) => {
+                            let encrypted = encrypted.into_owned();
+                            payload_len = encrypted.len();
 
-                    payload[first_payload_byte..first_payload_byte + payload_len]
-                        .copy_from_slice(&encrypted);
-                    dave_encrypted = true;
-                }
+                            payload[first_payload_byte..first_payload_byte + payload_len]
+                                .copy_from_slice(&encrypted);
+                            FrameOutcome::Encrypted
+                        },
+                        Err(e) => {
+                            // Dropping the frame keeps the call alive; a persistent failure shows
+                            // up in the withheld frame count.
+                            warn!(error = ?e, "DAVE encryption failed, frame withheld");
+                            FrameOutcome::Withheld
+                        },
+                    }
+                },
+                _ => FrameOutcome::Withheld,
             }
-        }
+        };
         self.interconnect
             .dave_tx_stats
-            .record(dave_version, dave_encrypted);
+            .record(dave_version, outcome);
+
+        if outcome == FrameOutcome::Withheld {
+            return Ok(0);
+        }
 
         let final_payload_size = conn
             .crypto_state
@@ -872,5 +888,47 @@ impl Mixer {
         }
 
         MixType::MixedPcm(len)
+    }
+}
+
+#[cfg(test)]
+mod dave_tests {
+    use super::*;
+    use tokio::runtime::Runtime;
+
+    fn mix_one_frame(dave_version: u16) -> (usize, crate::driver::DaveTxSnapshot) {
+        let rt = Runtime::new().unwrap();
+        let (mut mixer, _listeners) = Mixer::test_with_float(1, rt.handle().clone(), false);
+        mixer
+            .conn_active
+            .as_ref()
+            .unwrap()
+            .dave_protocol_version
+            .store(dave_version, Ordering::Relaxed);
+
+        let mut packet = [0u8; VOICE_PACKET_MAX];
+        let len = mixer.mix_and_build_packet(&mut packet).unwrap();
+
+        (len, mixer.interconnect.dave_tx_stats.snapshot())
+    }
+
+    #[test]
+    fn frame_without_dave_key_is_withheld() {
+        // The mock connection's DAVE session has no group yet, so no key to encrypt with.
+        let (len, stats) = mix_one_frame(davey::DAVE_PROTOCOL_VERSION);
+
+        assert_eq!(len, 0);
+        assert_eq!(stats.withheld_frames, 1);
+        assert_eq!(stats.plaintext_frames, 0);
+        assert_eq!(stats.encrypted_frames, 0);
+    }
+
+    #[test]
+    fn frame_without_dave_is_sent_unencrypted() {
+        let (len, stats) = mix_one_frame(0);
+
+        assert!(len > 0);
+        assert_eq!(stats.plaintext_frames, 1);
+        assert_eq!(stats.withheld_frames, 0);
     }
 }
