@@ -46,10 +46,6 @@ rusty_pool = { optional = true, version = "1.0.0" }
 serde = { version = "1", features = ["derive"] }
 serde-aux = { optional = true, version = "4" }
 serde_json = "1"
-serenity = { default-features = false, optional = true, git = "https://github.com/serenity-rs/serenity", branch = "next", features = [
-    "voice",
-    "gateway",
-] }
 serenity-voice-model = { optional = true, version = "0.3" }
 socket2 = { optional = true, version = "0.6" }
 streamcatcher = { optional = true, version = "1" }
@@ -81,7 +77,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "test-util"] }
 
 [features]
 # Core features
-default = ["driver", "gateway", "rustls", "serenity", "tungstenite"]
+default = ["driver", "gateway", "rustls", "tungstenite"]
 gateway = [
     "dep:async-trait",
     "dep:dashmap",
@@ -132,7 +128,6 @@ driver = [
 ]
 rustls = [
     "reqwest?/rustls",
-    "serenity?/rustls_backend",
     "stream_lib?/rustls",
     "tokio-tungstenite?/rustls-tls-native-roots",
     "tokio-websockets?/ring",
@@ -141,7 +136,6 @@ rustls = [
 ]
 native = [
     "reqwest?/native-tls",
-    "serenity?/native_tls_backend",
     "stream_lib?/native-tls",
     "tokio-tungstenite?/native-tls",
     "tokio-websockets?/native-tls",
@@ -177,3 +171,8 @@ harness = false
 [package.metadata.docs.rs]
 features = ["full-doc"]
 rustdoc-args = ["--cfg", "docsrs"]
+
+# serenity の連携は使わないため依存から外した。ソースに残る cfg(feature = "serenity") の警告を抑える
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(feature, values("serenity"))']
