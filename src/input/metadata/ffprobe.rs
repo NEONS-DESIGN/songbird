@@ -1,7 +1,79 @@
 use super::AuxMetadata;
-use serde::{Deserialize, Serialize};
-use serde_aux::prelude::*;
-use std::{collections::HashMap, time::Duration};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
+use std::{collections::HashMap, fmt::Display, str::FromStr, time::Duration};
+
+/// Reads an optional number that ffprobe may write as a number, a string, an empty string or null.
+fn deserialize_option_number_from_string<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr + Deserialize<'de>,
+    <T as FromStr>::Err: Display,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrText<T> {
+        Text(String),
+        Number(T),
+        Null,
+    }
+
+    match NumberOrText::<T>::deserialize(deserializer)? {
+        NumberOrText::Text(text) if text.is_empty() => Ok(None),
+        NumberOrText::Text(text) => text.parse().map(Some).map_err(D::Error::custom),
+        NumberOrText::Number(number) => Ok(Some(number)),
+        NumberOrText::Null => Ok(None),
+    }
+}
+
+/// Reads a flag that ffprobe may write as a bool, 0/1, 0.0/1.0, or any of those as a string.
+fn deserialize_bool_from_anything<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Text(String),
+        Int(i64),
+        Float(f64),
+        Bool(bool),
+    }
+
+    fn from_int<E: serde::de::Error>(value: i64) -> Result<bool, E> {
+        match value {
+            1 => Ok(true),
+            0 => Ok(false),
+            _ => Err(E::custom("The number is neither 1 nor 0")),
+        }
+    }
+
+    fn from_float<E: serde::de::Error>(value: f64) -> Result<bool, E> {
+        if (value - 1.0).abs() < f64::EPSILON {
+            Ok(true)
+        } else if value == 0.0 {
+            Ok(false)
+        } else {
+            Err(E::custom("The number is neither 1.0 nor 0.0"))
+        }
+    }
+
+    match Flag::deserialize(deserializer)? {
+        Flag::Bool(value) => Ok(value),
+        Flag::Int(value) => from_int(value),
+        Flag::Float(value) => from_float(value),
+        Flag::Text(text) => {
+            if let Ok(value) = text.to_lowercase().parse::<bool>() {
+                Ok(value)
+            } else if let Ok(value) = text.parse::<i64>() {
+                from_int(value)
+            } else if let Ok(value) = text.parse::<f64>() {
+                from_float(value)
+            } else {
+                Err(D::Error::custom(format!("Could not parse a bool from {text:?}")))
+            }
+        },
+    }
+}
 
 // These have been put together by looking at ffprobe's output
 // and the canonical data formats given in
@@ -171,5 +243,91 @@ impl Output {
         }
 
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn format_json(start_time: &str, duration: &str, size: &str, bit_rate: &str) -> String {
+        format!(
+            r#"{{"filename":"a.webm","nb_streams":1,"nb_programs":0,"format_name":"matroska,webm",
+            "start_time":{start_time},"duration":{duration},"size":{size},"bit_rate":{bit_rate},
+            "probe_score":100}}"#
+        )
+    }
+
+    fn disposition_json(values: [&str; 17]) -> String {
+        let names = [
+            "default", "dub", "original", "comment", "lyrics", "karaoke", "forced",
+            "hearing_impaired", "visual_impaired", "clean_effects", "attached_pic",
+            "timed_thumbnails", "captions", "descriptions", "metadata", "dependent",
+            "still_image",
+        ];
+        let fields: Vec<String> = names
+            .iter()
+            .zip(values)
+            .map(|(name, value)| format!(r#""{name}":{value}"#))
+            .collect();
+        format!("{{{}}}", fields.join(","))
+    }
+
+    #[test]
+    fn numbers_are_read_from_numbers_strings_empty_strings_and_null() {
+        let format: Format =
+            serde_json::from_str(&format_json(r#""1.5""#, "2.25", r#""""#, "null")).unwrap();
+        assert_eq!(format.start_time, Some(1.5));
+        assert_eq!(format.duration, Some(2.25));
+        assert_eq!(format.size, None);
+        assert_eq!(format.bit_rate, None);
+
+        let format: Format =
+            serde_json::from_str(&format_json("null", r#""3""#, r#""1024""#, "128000")).unwrap();
+        assert_eq!(format.start_time, None);
+        assert_eq!(format.duration, Some(3.0));
+        assert_eq!(format.size, Some(1024));
+        assert_eq!(format.bit_rate, Some(128_000));
+    }
+
+    #[test]
+    fn number_that_does_not_parse_is_an_error() {
+        let result = serde_json::from_str::<Format>(&format_json(r#""abc""#, "1", "1", "1"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn bools_are_read_from_numbers_strings_and_bools() {
+        let mut values = ["0"; 17];
+        values[0] = "1";
+        values[1] = "0";
+        values[2] = r#""true""#;
+        values[3] = r#""0""#;
+        values[4] = "false";
+        values[5] = r#""1""#;
+        values[6] = "1.0";
+        values[7] = r#""TRUE""#;
+        values[8] = r#""0.0""#;
+        let disposition: Disposition = serde_json::from_str(&disposition_json(values)).unwrap();
+        assert!(disposition.default);
+        assert!(!disposition.dub);
+        assert!(disposition.original);
+        assert!(!disposition.comment);
+        assert!(!disposition.lyrics);
+        assert!(disposition.karaoke);
+        assert!(disposition.forced);
+        assert!(disposition.hearing_impaired);
+        assert!(!disposition.visual_impaired);
+        assert!(!disposition.still_image);
+    }
+
+    #[test]
+    fn bool_from_other_number_or_text_is_an_error() {
+        for bad in ["2", "0.5", r#""yes""#, r#""2""#] {
+            let mut values = ["0"; 17];
+            values[0] = bad;
+            let result = serde_json::from_str::<Disposition>(&disposition_json(values));
+            assert!(result.is_err(), "{bad} should not parse as a bool");
+        }
     }
 }
