@@ -23,6 +23,7 @@ use crate::{
     tracks::{Action, LoopState, PlayError, PlayMode, TrackCommand, TrackHandle, TrackState, View},
     Config,
 };
+use davey::{errors::EncryptError, Codec, DaveSession, MediaType};
 use discortp::{
     discord::MutableKeepalivePacket,
     rtp::{MutableRtpPacket, RtpPacket},
@@ -33,9 +34,10 @@ use opus2::{Application as CodingMode, Bitrate, Encoder as OpusEncoder, SoftClip
 use rand::random;
 use rubato::Resampler;
 use std::{
+    fmt::Debug,
     io::Write,
     result::Result as StdResult,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, RwLock, RwLockWriteGuard},
     time::{Duration, Instant},
 };
 use symphonia::core::{
@@ -44,7 +46,7 @@ use symphonia::core::{
     units::Time,
 };
 use tokio::runtime::Handle;
-use tracing::{error, warn};
+use tracing::{error, info, trace, warn};
 
 #[cfg(test)]
 use crate::driver::test_config::{OutputMessage, OutputMode};
@@ -78,6 +80,11 @@ pub struct Mixer {
     symph_mix: AudioBuffer<f32>,
     resample_scratch: AudioBuffer<f32>,
 
+    /// Local patch: reused output buffer for DAVE encryption (avoids a per-frame allocation).
+    dave_buffer: Vec<u8>,
+    /// Local patch: consecutive DAVE encryption failures, so only the first one is warned about.
+    dave_encrypt_failures: u32,
+
     #[cfg(test)]
     pub remaining_loops: Option<u64>,
 
@@ -90,6 +97,32 @@ pub struct Mixer {
 impl Drop for Mixer {
     fn drop(&mut self) {
         self.dispose_all_tracks();
+    }
+}
+
+/// Local patch: lock the DAVE session for writing, failing closed on a poisoned lock.
+///
+/// A panic while the lock was held may have left the session half-updated, so it is dropped
+/// (frames are then withheld) and the poison is cleared; the WS task recreates the session.
+fn lock_dave_session(
+    lock: &RwLock<Option<DaveSession>>,
+) -> RwLockWriteGuard<'_, Option<DaveSession>> {
+    lock.write().unwrap_or_else(|poisoned| {
+        let mut guard = poisoned.into_inner();
+        lock.clear_poison();
+        *guard = None;
+        warn!("DAVE session lock was poisoned, dropping the session until it is recreated");
+        guard
+    })
+}
+
+/// Local patch: count a DAVE encryption failure, warning only on the first one of a run.
+fn note_dave_encrypt_failure(failures: &mut u32, reason: &dyn Debug) {
+    *failures = failures.saturating_add(1);
+    if *failures == 1 {
+        warn!(error = ?reason, "DAVE encryption failed, withholding frames until it recovers");
+    } else {
+        trace!(error = ?reason, failures = *failures, "DAVE encryption failed, frame withheld");
     }
 }
 
@@ -162,6 +195,9 @@ impl Mixer {
             sample_buffer,
             symph_mix,
             resample_scratch,
+
+            dave_buffer: Vec::with_capacity(VOICE_PACKET_MAX),
+            dave_encrypt_failures: 0,
 
             #[cfg(test)]
             remaining_loops: None,
@@ -628,6 +664,20 @@ impl Mixer {
             .as_mut()
             .expect("Shouldn't be mixing packets without access to a cipher + UDP dest.");
 
+        // Local patch: while DAVE is active and no key is available the frame is withheld
+        // anyway, so decide that before spending time on the Opus encode.
+        let dave_version = conn.dave_protocol_version.load(Ordering::Relaxed);
+        if dave_version != 0
+            && !lock_dave_session(&conn.dave_session)
+                .as_ref()
+                .is_some_and(DaveSession::can_encrypt)
+        {
+            self.interconnect
+                .dave_tx_stats
+                .record(dave_version, FrameOutcome::Withheld);
+            return Ok(0);
+        }
+
         let mut rtp = MutableRtpPacket::new(packet).expect(
             "FATAL: Too few bytes in self.packet for RTP header.\
                 (Blame: VOICE_PACKET_MAX?)",
@@ -650,32 +700,52 @@ impl Mixer {
 
         // While DAVE is active, a frame is only sent once it can be end-to-end encrypted:
         // receiving clients discard unencrypted frames, and the voice server should not get them.
-        let dave_version = conn.dave_protocol_version.load(Ordering::Relaxed);
         let outcome = if dave_version == 0 {
             FrameOutcome::Plaintext
         } else {
-            match conn.dave_session.write().unwrap().as_mut() {
-                Some(dave_session) if dave_session.can_encrypt() => {
-                    match dave_session.encrypt_opus(
-                        &payload[first_payload_byte..first_payload_byte + payload_len],
-                    ) {
-                        Ok(encrypted) => {
-                            let encrypted = encrypted.into_owned();
-                            payload_len = encrypted.len();
+            // Local patch: encrypt into a reused buffer instead of a new Vec per frame, and
+            // withhold (instead of panicking) if the result does not fit in the payload.
+            let plain = &payload[first_payload_byte..first_payload_byte + payload_len];
+            let result = match lock_dave_session(&conn.dave_session).as_mut() {
+                Some(dave_session) => dave_session.encrypt_into(
+                    MediaType::AUDIO,
+                    Codec::OPUS,
+                    plain,
+                    &mut self.dave_buffer,
+                ),
+                None => Err(EncryptError::NotReady),
+            };
 
-                            payload[first_payload_byte..first_payload_byte + payload_len]
-                                .copy_from_slice(&encrypted);
-                            FrameOutcome::Encrypted
-                        },
-                        Err(e) => {
-                            // Dropping the frame keeps the call alive; a persistent failure shows
-                            // up in the withheld frame count.
-                            warn!(error = ?e, "DAVE encryption failed, frame withheld");
-                            FrameOutcome::Withheld
-                        },
+            match result {
+                Ok(()) if first_payload_byte + self.dave_buffer.len() <= total_payload_space => {
+                    payload_len = self.dave_buffer.len();
+                    payload[first_payload_byte..first_payload_byte + payload_len]
+                        .copy_from_slice(&self.dave_buffer);
+
+                    if self.dave_encrypt_failures != 0 {
+                        info!(
+                            failed_frames = self.dave_encrypt_failures,
+                            "DAVE encryption recovered"
+                        );
+                        self.dave_encrypt_failures = 0;
                     }
+                    FrameOutcome::Encrypted
                 },
-                _ => FrameOutcome::Withheld,
+                Ok(()) => {
+                    note_dave_encrypt_failure(
+                        &mut self.dave_encrypt_failures,
+                        &"encrypted frame does not fit in the packet",
+                    );
+                    FrameOutcome::Withheld
+                },
+                // The key went away since the check above: same as having no key.
+                Err(EncryptError::NotReady) => FrameOutcome::Withheld,
+                Err(e) => {
+                    // Dropping the frame keeps the call alive; a persistent failure shows
+                    // up in the withheld frame count.
+                    note_dave_encrypt_failure(&mut self.dave_encrypt_failures, &e);
+                    FrameOutcome::Withheld
+                },
             }
         };
         self.interconnect
@@ -939,6 +1009,42 @@ mod dave_tests {
         assert_eq!(stats.withheld_frames, 1);
         assert_eq!(stats.plaintext_frames, 0);
         assert_eq!(stats.encrypted_frames, 0);
+    }
+
+    // Local patch: a poisoned DAVE lock must not panic the mixer, and fails closed.
+    #[test]
+    fn poisoned_dave_lock_withholds_and_drops_session() {
+        let rt = Runtime::new().unwrap();
+        let (mut mixer, _listeners) = Mixer::test_with_float(1, rt.handle().clone(), false);
+        let lock = mixer.conn_active.as_ref().unwrap().dave_session.clone();
+
+        let poisoner = lock.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.write();
+            panic!("poisoning the DAVE lock for the test");
+        })
+        .join();
+        assert!(lock.is_poisoned());
+
+        let mut packet = [0u8; VOICE_PACKET_MAX];
+        let len = mixer.mix_and_build_packet(&mut packet).unwrap();
+
+        assert_eq!(len, 0);
+        assert_eq!(
+            mixer.interconnect.dave_tx_stats.snapshot().withheld_frames,
+            1
+        );
+        assert!(!lock.is_poisoned());
+        assert!(lock.read().unwrap().is_none());
+
+        // A session installed afterwards (as the WS task does) is kept by later frames.
+        *lock.write().unwrap() =
+            Some(DaveSession::new(std::num::NonZeroU16::new(1).unwrap(), 1, 1, None).unwrap());
+        let len = mixer.mix_and_build_packet(&mut packet).unwrap();
+
+        assert_eq!(len, 0);
+        assert!(!lock.is_poisoned());
+        assert!(lock.read().unwrap().is_some());
     }
 
     #[test]
