@@ -299,4 +299,78 @@ mod tests {
         let delta = Duration::from_millis(100);
         assert!(answer > target - delta && answer < target + delta);
     }
+
+    // Local patch: regression test for keeping a seek which arrives while the input is
+    // still being prepared (it used to be dropped, so the track played from the start).
+    const SLOW_CREATE_DELAY: Duration = Duration::from_millis(500);
+
+    struct SlowFile(File<&'static str>);
+
+    #[async_trait::async_trait]
+    impl crate::input::Compose for SlowFile {
+        fn create(
+            &mut self,
+        ) -> Result<
+            crate::input::AudioStream<Box<dyn symphonia::core::io::MediaSource>>,
+            crate::input::AudioStreamError,
+        > {
+            self.0.create()
+        }
+
+        async fn create_async(
+            &mut self,
+        ) -> Result<
+            crate::input::AudioStream<Box<dyn symphonia::core::io::MediaSource>>,
+            crate::input::AudioStreamError,
+        > {
+            tokio::time::sleep(SLOW_CREATE_DELAY).await;
+            self.0.create_async().await
+        }
+
+        fn should_create_async(&self) -> bool {
+            true
+        }
+    }
+
+    struct Signal(Sender<()>);
+
+    #[async_trait::async_trait]
+    impl EventHandler for Signal {
+        async fn act(&self, _ctx: &crate::EventContext<'_>) -> Option<Event> {
+            _ = self.0.send(());
+            Some(Event::Cancel)
+        }
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn seek_while_preparing_is_kept() {
+        let (t_handle, config) = Config::test_cfg(true);
+        let mut driver = Driver::new(config.clone());
+
+        let input = crate::input::Input::Lazy(Box::new(SlowFile(File::new(FILE_WAV_TARGET))));
+        let handle = driver.play(Track::from(input));
+
+        let (tx, rx) = flume::bounded(1);
+        handle
+            .add_event(
+                Event::Track(crate::events::TrackEvent::Preparing),
+                Signal(tx),
+            )
+            .expect("Adding track evt should not fail before any ticks.");
+        while rx.try_recv().is_err() {
+            t_handle.skip(1).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let target = Duration::from_millis(500);
+        let callback = handle.seek(target);
+        t_handle.spawn_ticker();
+
+        let answer = callback.result_async().await;
+        assert!(answer.is_ok(), "Seek was lost: {answer:?}");
+        let answer = answer.unwrap();
+        let delta = Duration::from_millis(100);
+        assert!(answer.abs_diff(target) < delta);
+    }
 }

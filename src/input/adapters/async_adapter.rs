@@ -395,3 +395,83 @@ pub trait AsyncMediaSource: AsyncRead + AsyncSeek + Send + Sync + Unpin {
         Err(AudioStreamError::Unsupported)
     }
 }
+
+// Local patch: regression tests for the seek fixes in this adapter.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const SMALL_RING: usize = 1024;
+    const LONG_LEN: usize = 64 * 1024;
+    const SHORT_LEN: usize = 100;
+    const PATTERN_MODULUS: usize = 251;
+    const READ_LEN: usize = 16;
+
+    #[async_trait]
+    impl AsyncMediaSource for Cursor<Vec<u8>> {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        async fn byte_len(&self) -> Option<u64> {
+            Some(self.get_ref().len() as u64)
+        }
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % PATTERN_MODULUS) as u8).collect()
+    }
+
+    fn make_stream(len: usize) -> (AsyncAdapterStream, Vec<u8>) {
+        let data = pattern(len);
+        let source = Box::new(Cursor::new(data.clone()));
+        (AsyncAdapterStream::new(source, SMALL_RING), data)
+    }
+
+    fn read_n(stream: &mut AsyncAdapterStream, n: usize) -> Vec<u8> {
+        let mut out = vec![0u8; n];
+        stream.read_exact(&mut out).unwrap();
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ntest::timeout(10_000)]
+    async fn seek_discards_prefetched_bytes() {
+        let (mut stream, data) = make_stream(LONG_LEN);
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(read_n(&mut stream, READ_LEN), data[..READ_LEN]);
+
+            let target = 5000;
+            assert_eq!(
+                stream.seek(SeekFrom::Start(target as u64)).unwrap(),
+                target as u64
+            );
+            assert_eq!(read_n(&mut stream, READ_LEN), data[target..][..READ_LEN]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ntest::timeout(10_000)]
+    async fn seek_after_end_reads_again() {
+        let (mut stream, data) = make_stream(SHORT_LEN);
+        tokio::task::spawn_blocking(move || {
+            let mut all = vec![];
+            stream.read_to_end(&mut all).unwrap();
+            assert_eq!(all, data);
+
+            let target = 10;
+            assert_eq!(
+                stream.seek(SeekFrom::Start(target as u64)).unwrap(),
+                target as u64
+            );
+            let mut rest = vec![];
+            stream.read_to_end(&mut rest).unwrap();
+            assert_eq!(rest, data[target..]);
+        })
+        .await
+        .unwrap();
+    }
+}
