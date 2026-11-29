@@ -16,7 +16,7 @@ use crate::{driver::dave_stats::DaveTxStats, events::GlobalEvents};
 use flume::Sender;
 use std::sync::Arc;
 use tokio::{spawn, sync::Mutex as AsyncMutex};
-use tracing::trace;
+use tracing::{trace, warn};
 
 #[derive(Clone, Debug)]
 pub struct Interconnect {
@@ -37,6 +37,21 @@ impl Interconnect {
     pub fn poison_all(&self) {
         drop(self.mixer.send(MixerMessage::Poison));
         self.poison();
+    }
+
+    /// Sends a message to the event task, restarting the task first if it has died.
+    ///
+    /// Local patch: messages from the driver's core (adding or removing global handlers,
+    /// connect/disconnect events) were dropped while the event task was dead, so e.g. a
+    /// `remove_all_global_events` followed by new handlers was lost, and the old handlers
+    /// came back once the mixer restarted the task. The task now restarts at once, on the
+    /// shared global handlers, and gets the message in order.
+    pub fn send_event(&mut self, msg: EventMessage) {
+        if let Err(flume::SendError(msg)) = self.events.send(msg) {
+            warn!("Event task was not running; restarting it.");
+            self.restart_volatile_internals();
+            drop(self.events.send(msg));
+        }
     }
 
     pub fn restart_volatile_internals(&mut self) {

@@ -102,7 +102,7 @@ async fn runner(
                     // This allows the gateway component to keep sending join requests independent
                     // of driver failures.
                     connection = ConnectionRetryData::connect(tx, info, &mut attempt_idx)
-                        .attempt(&mut retrying, &interconnect, &config)
+                        .attempt(&mut retrying, &mut interconnect, &config)
                         .await;
                 } else {
                     // No reconnection was attempted as there's a valid, identical connection;
@@ -115,7 +115,7 @@ async fn runner(
                 if retry_idx == attempt_idx {
                     if let Some(progress) = retrying.take() {
                         connection = progress
-                            .attempt(&mut retrying, &interconnect, &config)
+                            .attempt(&mut retrying, &mut interconnect, &config)
                             .await;
                     }
                 }
@@ -126,13 +126,13 @@ async fn runner(
                 drop(interconnect.mixer.send(MixerMessage::RebuildEncoder));
 
                 if let Some(conn) = last_conn {
-                    drop(interconnect.events.send(EventMessage::FireCoreEvent(
+                    interconnect.send_event(EventMessage::FireCoreEvent(
                         CoreContext::DriverDisconnect(InternalDisconnect {
                             kind: DisconnectKind::Runtime,
                             reason: Some(DisconnectReason::Requested),
                             info: conn.info.clone(),
                         }),
-                    )));
+                    ));
                 }
             },
             CoreMessage::SignalWsClosure(ws_idx, ws_info, mut reason) => {
@@ -152,13 +152,13 @@ async fn runner(
                 // Conn may have been unset earlier (i.e., in a deliberate disconnect).
                 // If so, do not repropagate/repeat the disconnect event.
                 if conn.is_some() {
-                    drop(interconnect.events.send(EventMessage::FireCoreEvent(
+                    interconnect.send_event(EventMessage::FireCoreEvent(
                         CoreContext::DriverDisconnect(InternalDisconnect {
                             kind: DisconnectKind::Runtime,
                             reason,
                             info: ws_info,
                         }),
-                    )));
+                    ));
                 }
             },
             CoreMessage::SetTrack(s) => {
@@ -178,10 +178,10 @@ async fn runner(
                 drop(interconnect.mixer.send(MixerMessage::SetConfig(new_config)));
             },
             CoreMessage::AddEvent(evt) => {
-                drop(interconnect.events.send(EventMessage::AddGlobalEvent(evt)));
+                interconnect.send_event(EventMessage::AddGlobalEvent(evt));
             },
             CoreMessage::RemoveGlobalEvents => {
-                drop(interconnect.events.send(EventMessage::RemoveGlobalEvents));
+                interconnect.send_event(EventMessage::RemoveGlobalEvents);
             },
             CoreMessage::Mute(m) => {
                 drop(interconnect.mixer.send(MixerMessage::SetMute(m)));
@@ -205,15 +205,15 @@ async fn runner(
 
                     if full_connect {
                         connection = ConnectionRetryData::reconnect(info, &mut attempt_idx)
-                            .attempt(&mut retrying, &interconnect, &config)
+                            .attempt(&mut retrying, &mut interconnect, &config)
                             .await;
                     } else if let Some(ref connection) = &connection {
-                        drop(interconnect.events.send(EventMessage::FireCoreEvent(
+                        interconnect.send_event(EventMessage::FireCoreEvent(
                             CoreContext::DriverReconnect(InternalConnect {
                                 info: connection.info.clone(),
                                 ssrc: connection.ssrc,
                             }),
-                        )));
+                        ));
                     }
                 }
             },
@@ -222,7 +222,7 @@ async fn runner(
                     let info = conn.info.clone();
 
                     connection = ConnectionRetryData::reconnect(info, &mut attempt_idx)
-                        .attempt(&mut retrying, &interconnect, &config)
+                        .attempt(&mut retrying, &mut interconnect, &config)
                         .await;
                 },
             CoreMessage::RebuildInterconnect => {
@@ -272,7 +272,7 @@ impl ConnectionRetryData {
     async fn attempt(
         mut self,
         attempt_slot: &mut Option<Self>,
-        interconnect: &Interconnect,
+        interconnect: &mut Interconnect,
         config: &Config,
     ) -> Option<Connection> {
         match Connection::new(self.info.clone(), interconnect, config, self.idx).await {
@@ -282,20 +282,20 @@ impl ConnectionRetryData {
                         // Other side may not be listening: this is fine.
                         drop(tx.send(Ok(())));
 
-                        drop(interconnect.events.send(EventMessage::FireCoreEvent(
+                        interconnect.send_event(EventMessage::FireCoreEvent(
                             CoreContext::DriverConnect(InternalConnect {
                                 info: connection.info.clone(),
                                 ssrc: connection.ssrc,
                             }),
-                        )));
+                        ));
                     },
                     ConnectionFlavour::Reconnect => {
-                        drop(interconnect.events.send(EventMessage::FireCoreEvent(
+                        interconnect.send_event(EventMessage::FireCoreEvent(
                             CoreContext::DriverReconnect(InternalConnect {
                                 info: connection.info.clone(),
                                 ssrc: connection.ssrc,
                             }),
-                        )));
+                        ));
                     },
                 }
 
@@ -332,22 +332,22 @@ impl ConnectionRetryData {
                             // See above.
                             drop(tx.send(Err(why)));
 
-                            drop(interconnect.events.send(EventMessage::FireCoreEvent(
+                            interconnect.send_event(EventMessage::FireCoreEvent(
                                 CoreContext::DriverDisconnect(InternalDisconnect {
                                     kind: DisconnectKind::Connect,
                                     reason,
                                     info: self.info,
                                 }),
-                            )));
+                            ));
                         },
                         ConnectionFlavour::Reconnect => {
-                            drop(interconnect.events.send(EventMessage::FireCoreEvent(
+                            interconnect.send_event(EventMessage::FireCoreEvent(
                                 CoreContext::DriverDisconnect(InternalDisconnect {
                                     kind: DisconnectKind::Reconnect,
                                     reason,
                                     info: self.info,
                                 }),
-                            )));
+                            ));
                         },
                     }
                 }

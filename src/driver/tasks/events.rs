@@ -4,16 +4,30 @@ use crate::{
     tracks::{ReadyState, TrackHandle, TrackState},
 };
 use flume::Receiver;
-use std::sync::Arc;
-use tokio::sync::Mutex as AsyncMutex;
-use tracing::{debug, info, instrument, trace};
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::Mutex as AsyncMutex, time::timeout};
+use tracing::{debug, error, info, instrument, trace};
+
+/// Local patch: how long a (re)started event task waits for the shared global handlers.
+/// A task is only restarted once the previous one has stopped, so this normally takes no
+/// time; the limit keeps a wedged previous task from stopping all events.
+const GLOBAL_EVENTS_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Local patch: `global` is shared with the `Interconnect`, so a task restarted after this
 /// one died keeps the global handlers. The lock is taken once for the task's lifetime (no
 /// per-message cost); a dead task releases it, including when it panicked.
 #[instrument(skip(evt_rx, global))]
 pub(crate) async fn runner(evt_rx: Receiver<EventMessage>, global: Arc<AsyncMutex<GlobalEvents>>) {
-    let mut global = global.lock_owned().await;
+    let mut guard = timeout(GLOBAL_EVENTS_LOCK_TIMEOUT, global.lock_owned())
+        .await
+        .ok();
+    let mut local = GlobalEvents::default();
+    let global: &mut GlobalEvents = if let Some(guard) = guard.as_deref_mut() {
+        guard
+    } else {
+        error!("Global event handlers are held by a stuck event task; starting without them.");
+        &mut local
+    };
     // Track indices from a previous task refer to its own track list, which is rebuilt.
     global.awaiting_tick.clear();
 
@@ -196,6 +210,57 @@ mod tests {
         tx.send(client_disconnect()).unwrap();
         tx.send(EventMessage::Poison).unwrap();
         second.await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    async fn wait_for_calls(calls: &AtomicUsize, expected: usize) {
+        while calls.load(Ordering::Relaxed) != expected {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    // Local patch: messages sent while the event task is dead restart it and are not lost,
+    // so a removal is not undone by the restart and later messages still arrive in order.
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn sending_to_a_dead_event_task_restarts_it() {
+        let (core, _core_rx) = flume::unbounded();
+        let (mixer, _mixer_rx) = flume::unbounded();
+        let (events, dead_rx) = flume::unbounded();
+        drop(dead_rx);
+        let mut interconnect = Interconnect {
+            core,
+            events,
+            mixer,
+            dave_tx_stats: Arc::default(),
+            global_events: Arc::default(),
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        interconnect
+            .global_events
+            .lock()
+            .await
+            .add_event(EventData::new(
+                Event::Core(CoreEvent::ClientDisconnect),
+                Counter(calls.clone()),
+            ));
+
+        interconnect.send_event(client_disconnect());
+        wait_for_calls(&calls, 1).await;
+
+        // The removal reaches the restarted task before the next event.
+        interconnect.send_event(EventMessage::RemoveGlobalEvents);
+        interconnect.send_event(client_disconnect());
+        interconnect.send_event(EventMessage::AddGlobalEvent(EventData::new(
+            Event::Core(CoreEvent::ClientDisconnect),
+            Counter(calls.clone()),
+        )));
+        interconnect.send_event(client_disconnect());
+        wait_for_calls(&calls, 2).await;
+
+        // Had the removal been lost, the old handler would also have fired (3 calls).
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }
