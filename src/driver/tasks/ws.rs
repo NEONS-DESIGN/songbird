@@ -1,4 +1,4 @@
-use super::message::*;
+use super::{message::*, write_dave_session};
 use crate::{
     driver::tasks::error::DaveReinitError,
     events::CoreContext,
@@ -869,26 +869,6 @@ fn ws_error_is_not_final(err: &WsError) -> bool {
     }
 }
 
-/// Locks the shared DAVE session for writing, and returns whether it was destroyed.
-///
-/// Local patch: a panic elsewhere while holding the lock poisons it, and the
-/// session may then hold half-updated MLS state. Instead of panicking with
-/// `unwrap()` or reusing it, destroy the session (fail closed) and clear the poison.
-fn write_dave_session(
-    dave_session: &RwLock<Option<davey::DaveSession>>,
-) -> (RwLockWriteGuard<'_, Option<davey::DaveSession>>, bool) {
-    match dave_session.write() {
-        Ok(guard) => (guard, false),
-        Err(poisoned) => {
-            warn!("DAVE session lock was poisoned; destroying the session");
-            let mut guard = poisoned.into_inner();
-            *guard = None;
-            dave_session.clear_poison();
-            (guard, true)
-        },
-    }
-}
-
 /// Reinitialises the shared DAVE session, or creates it if there is none, and
 /// returns a fresh key package to announce.
 fn reinit_or_create_dave_session(
@@ -1159,10 +1139,10 @@ mod tests {
         assert!(state.pending_transitions.contains_key(&TRANSITION_ID));
 
         // An upgrade must survive: dropping it would leave version 0 (plaintext).
-        const UPGRADE_TRANSITION_ID: u16 = 8;
+        let upgrade_transition_id: u16 = 8;
         state
             .pending_transitions
-            .insert(UPGRADE_TRANSITION_ID, davey::DAVE_PROTOCOL_VERSION);
+            .insert(upgrade_transition_id, davey::DAVE_PROTOCOL_VERSION);
 
         let outbox = process(
             &mut state,
@@ -1175,7 +1155,7 @@ mod tests {
         assert!(!state.pending_transitions.contains_key(&TRANSITION_ID));
         assert!(state
             .pending_transitions
-            .contains_key(&UPGRADE_TRANSITION_ID));
+            .contains_key(&upgrade_transition_id));
 
         // The stale downgrade to version 0 (plaintext) must not apply any more.
         let outbox = process(

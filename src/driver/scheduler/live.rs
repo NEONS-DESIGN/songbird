@@ -765,7 +765,7 @@ mod test {
             ssrc: 1,
             rtp_sequence: 0,
             rtp_timestamp: 0,
-            park_time: activation_time - parked_for,
+            park_time: activation_time.checked_sub(parked_for).unwrap(),
             last_cost: None,
             cull_handle: None,
         };

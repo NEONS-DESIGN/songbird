@@ -4,7 +4,7 @@ mod ssrc_state;
 
 use self::{decode_sizes::*, playout_buffer::*, ssrc_state::*};
 
-use super::message::*;
+use super::{message::*, write_dave_session};
 use crate::{
     constants::*,
     driver::{crypto::Cipher, CryptoMode, DecodeMode},
@@ -214,7 +214,9 @@ impl UdpRx {
                         let Some(user_id) = self.ssrc_signalling.ssrc_user_map.get(&ssrc) else {
                             return;
                         };
-                        let Some(ref mut dave_session) = *self.dave_session.write().unwrap() else {
+                        // Local patch: fail closed on a poisoned lock (the packet is dropped).
+                        let Some(ref mut dave_session) = *write_dave_session(&self.dave_session).0
+                        else {
                             return;
                         };
 

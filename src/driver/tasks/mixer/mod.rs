@@ -14,6 +14,7 @@ use super::{
     disposal::DisposalThread,
     error::{Error, Result},
     message::*,
+    write_dave_session,
 };
 use crate::{
     constants::*,
@@ -37,7 +38,7 @@ use std::{
     fmt::Debug,
     io::Write,
     result::Result as StdResult,
-    sync::{atomic::Ordering, Arc, RwLock, RwLockWriteGuard},
+    sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
 use symphonia::core::{
@@ -98,22 +99,6 @@ impl Drop for Mixer {
     fn drop(&mut self) {
         self.dispose_all_tracks();
     }
-}
-
-/// Local patch: lock the DAVE session for writing, failing closed on a poisoned lock.
-///
-/// A panic while the lock was held may have left the session half-updated, so it is dropped
-/// (frames are then withheld) and the poison is cleared; the WS task recreates the session.
-fn lock_dave_session(
-    lock: &RwLock<Option<DaveSession>>,
-) -> RwLockWriteGuard<'_, Option<DaveSession>> {
-    lock.write().unwrap_or_else(|poisoned| {
-        let mut guard = poisoned.into_inner();
-        lock.clear_poison();
-        *guard = None;
-        warn!("DAVE session lock was poisoned, dropping the session until it is recreated");
-        guard
-    })
 }
 
 /// Local patch: bytes to keep free after an Opus frame for DAVE, given its protocol version.
@@ -677,7 +662,8 @@ impl Mixer {
         // anyway, so decide that before spending time on the Opus encode.
         let dave_version = conn.dave_protocol_version.load(Ordering::Relaxed);
         if dave_version != 0
-            && !lock_dave_session(&conn.dave_session)
+            && !write_dave_session(&conn.dave_session)
+                .0
                 .as_ref()
                 .is_some_and(DaveSession::can_encrypt)
         {
@@ -718,7 +704,7 @@ impl Mixer {
             // Local patch: encrypt into a reused buffer instead of a new Vec per frame, and
             // withhold (instead of panicking) if the result does not fit in the payload.
             let plain = &payload[first_payload_byte..first_payload_byte + payload_len];
-            let result = match lock_dave_session(&conn.dave_session).as_mut() {
+            let result = match write_dave_session(&conn.dave_session).0.as_mut() {
                 Some(dave_session) => dave_session.encrypt_into(
                     MediaType::AUDIO,
                     Codec::OPUS,

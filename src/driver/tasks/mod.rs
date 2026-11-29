@@ -23,10 +23,10 @@ use crate::{
 use flume::{Receiver, Sender};
 use message::*;
 use tokio::{spawn, time::sleep as tsleep};
-use tracing::{debug, instrument, trace};
+use tracing::{debug, instrument, trace, warn};
 
 use super::dave_stats::DaveTxStats;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
 pub(crate) fn start(
     config: Config,
@@ -358,4 +358,27 @@ impl ConnectionRetryData {
 enum ConnectionFlavour {
     Connect(Sender<Result<(), ConnectionError>>),
     Reconnect,
+}
+
+/// Locks the shared DAVE session for writing, and returns whether it was destroyed.
+///
+/// Local patch: a panic elsewhere while holding the lock poisons it, and the
+/// session may then hold half-updated MLS state. Instead of panicking with
+/// `unwrap()` or reusing it, destroy the session (fail closed: with a non-zero
+/// protocol version and no session, frames are withheld) and clear the poison.
+/// Shared by the WS task, the mixer and the receive task so that all of them
+/// follow the same policy; the WS task then recreates the session.
+pub(crate) fn write_dave_session(
+    dave_session: &RwLock<Option<davey::DaveSession>>,
+) -> (RwLockWriteGuard<'_, Option<davey::DaveSession>>, bool) {
+    match dave_session.write() {
+        Ok(guard) => (guard, false),
+        Err(poisoned) => {
+            warn!("DAVE session lock was poisoned; destroying the session");
+            let mut guard = poisoned.into_inner();
+            *guard = None;
+            dave_session.clear_poison();
+            (guard, true)
+        },
+    }
 }
