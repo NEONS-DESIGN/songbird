@@ -688,13 +688,19 @@ impl Mixer {
 
         // Local patch: while DAVE is active and no key is available the frame is withheld
         // anyway, so decide that before spending time on the Opus encode.
+        // The DAVE session is locked once per frame, from this check to the encryption below
+        // (upstream locked it twice), so the key checked is the one used.
         let dave_version = conn.dave_protocol_version.load(Ordering::Relaxed);
-        if dave_version != 0
-            && !write_dave_session(&conn.dave_session)
-                .0
-                .as_ref()
-                .is_some_and(DaveSession::can_encrypt)
+        let mut dave_guard = if dave_version == 0 {
+            None
+        } else {
+            Some(write_dave_session(&conn.dave_session).0)
+        };
+        if dave_guard
+            .as_ref()
+            .is_some_and(|session| !session.as_ref().is_some_and(DaveSession::can_encrypt))
         {
+            drop(dave_guard);
             self.interconnect
                 .dave_tx_stats
                 .record(dave_version, FrameOutcome::Withheld);
@@ -726,13 +732,11 @@ impl Mixer {
 
         // While DAVE is active, a frame is only sent once it can be end-to-end encrypted:
         // receiving clients discard unencrypted frames, and the voice server should not get them.
-        let outcome = if dave_version == 0 {
-            FrameOutcome::Plaintext
-        } else {
+        let outcome = if let Some(session) = dave_guard.as_mut() {
             // Local patch: encrypt into a reused buffer instead of a new Vec per frame, and
             // withhold (instead of panicking) if the result does not fit in the payload.
             let plain = &payload[first_payload_byte..first_payload_byte + payload_len];
-            let result = match write_dave_session(&conn.dave_session).0.as_mut() {
+            let result = match session.as_mut() {
                 Some(dave_session) => dave_session.encrypt_into(
                     MediaType::AUDIO,
                     Codec::OPUS,
@@ -764,7 +768,7 @@ impl Mixer {
                     );
                     FrameOutcome::Withheld
                 },
-                // The key went away since the check above: same as having no key.
+                // davey not ready to encrypt: same as having no key.
                 Err(EncryptError::NotReady) => FrameOutcome::Withheld,
                 Err(e) => {
                     // Dropping the frame keeps the call alive; a persistent failure shows
@@ -773,7 +777,11 @@ impl Mixer {
                     FrameOutcome::Withheld
                 },
             }
+        } else {
+            FrameOutcome::Plaintext
         };
+        // Local patch: unlock before the transport encryption, which does not need it.
+        drop(dave_guard);
         self.interconnect
             .dave_tx_stats
             .record(dave_version, outcome);
