@@ -511,19 +511,12 @@ impl Mixer {
         // an unmuted mixed frame, so while muted (or on passthrough/silent ticks) the tracks
         // kept adding into stale samples and the first unmuted frame played their sum.
         self.symph_mix.render_silence(Some(MONO_FRAME_SIZE));
-        self.resample_scratch.clear();
+        // Local patch: `resample_scratch` is cleared by `mix_symph_indiv` before each use.
 
         // Walk over all the audio files, combining into one audio frame according
         // to volume, play state, etc.
-        let mut mix_len = {
-            let out = self.mix_tracks(packet);
-
-            // TODO: Is this correct? This was `copy_interleaved_typed` before
-            self.symph_mix
-                .copy_to_slice_interleaved(&mut self.sample_buffer);
-
-            out
-        };
+        // Local patch: interleaving moved below, so it only runs for frames that get encoded.
+        let mut mix_len = self.mix_tracks(packet);
 
         if self.muted {
             mix_len = MixType::MixedPcm(0);
@@ -554,6 +547,12 @@ impl Mixer {
             self.silence_frames = 5;
 
             if let MixType::MixedPcm(n) = mix_len {
+                // Local patch: interleave here instead of on every tick. Passthrough, silent and
+                // muted ticks never read `sample_buffer`.
+                // TODO: Is this correct? This was `copy_interleaved_typed` before
+                self.symph_mix
+                    .copy_to_slice_interleaved(&mut self.sample_buffer);
+
                 if self.config.use_softclip {
                     self.soft_clip
                         .apply(&mut self.sample_buffer[..n * self.config.mix_mode.channels()]);
