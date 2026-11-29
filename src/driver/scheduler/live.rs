@@ -275,7 +275,7 @@ impl Live {
             if *packet_len == 0 {
                 mixer.test_signal_empty_tick();
             }
-            advance_rtp_counters(packet);
+            advance_rtp_counters(packet, *packet_len > 0);
         }
 
         for (i, mixer) in self.tasks.iter_mut().enumerate() {
@@ -703,13 +703,18 @@ fn get_memory_indices(idx: usize) -> (usize, usize) {
     (block, inner_unscaled * VOICE_PACKET_MAX)
 }
 
+/// Local patch: the timestamp always advances by one frame (it tracks time), but the
+/// sequence number only advances when a packet was sent. Upstream bumped both on every
+/// tick, so withheld (DAVE), silent and paused ticks showed up as packet loss to receivers.
 #[inline]
-fn advance_rtp_counters(packet: &mut [u8]) {
+fn advance_rtp_counters(packet: &mut [u8], sent: bool) {
     let mut rtp = MutableRtpPacket::new(packet).expect(
         "FATAL: Too few bytes in self.packet for RTP header.\
             (Blame: VOICE_PACKET_MAX?)",
     );
-    rtp.set_sequence(rtp.get_sequence() + 1);
+    if sent {
+        rtp.set_sequence(rtp.get_sequence() + 1);
+    }
     rtp.set_timestamp(rtp.get_timestamp() + MONO_FRAME_SIZE as u32);
 }
 
@@ -774,6 +779,27 @@ mod test {
         let rtp = RtpPacket::new(&sched.core.packets[0][..]).unwrap();
         let expected = (parked_for.as_secs_f64() * SAMPLE_RATE_RAW as f64) as u32;
         assert_eq!(rtp.get_timestamp(), expected.into());
+    }
+
+    // Local patch: only sent packets consume a sequence number; time always advances.
+    #[test]
+    fn rtp_sequence_advances_only_for_sent_packets() {
+        let mut packet = [0u8; VOICE_PACKET_MAX];
+        {
+            let mut rtp = MutableRtpPacket::new(&mut packet[..]).unwrap();
+            rtp.set_sequence(u16::MAX.into());
+            rtp.set_timestamp(7.into());
+        }
+
+        advance_rtp_counters(&mut packet, false);
+        let rtp = RtpPacket::new(&packet[..]).unwrap();
+        assert_eq!(rtp.get_sequence(), u16::MAX.into());
+        assert_eq!(rtp.get_timestamp(), (7 + MONO_FRAME_SIZE as u32).into());
+
+        advance_rtp_counters(&mut packet, true);
+        let rtp = RtpPacket::new(&packet[..]).unwrap();
+        assert_eq!(rtp.get_sequence(), 0.into());
+        assert_eq!(rtp.get_timestamp(), (7 + 2 * MONO_FRAME_SIZE as u32).into());
     }
 
     // Local patch: a long stall resets the deadline instead of bursting the backlog.
