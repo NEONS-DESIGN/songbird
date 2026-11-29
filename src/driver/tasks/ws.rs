@@ -1,7 +1,7 @@
 use super::{message::*, write_dave_session};
 use crate::{
     driver::tasks::error::DaveReinitError,
-    events::CoreContext,
+    events::{context_data::DisconnectReason, CoreContext},
     model::{
         payload::{Heartbeat, Speaking},
         CloseCode as VoiceCloseCode,
@@ -12,7 +12,8 @@ use crate::{
     ws::{Error as WsError, WsStream},
     ConnectionInfo,
 };
-use flume::Receiver;
+use flume::{Receiver, Sender};
+use futures::FutureExt;
 use rand::{distr::Uniform, RngExt};
 use serenity_voice_model::{
     id::UserId,
@@ -26,7 +27,9 @@ use serenity_voice_model::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     num::NonZeroU16,
+    panic::AssertUnwindSafe,
     sync::{
         atomic::{AtomicU16, Ordering},
         Arc,
@@ -861,8 +864,35 @@ impl DaveState {
 #[instrument(skip(interconnect, aux))]
 pub(crate) async fn runner(mut interconnect: Interconnect, mut aux: AuxNetwork) {
     trace!("WS thread started.");
-    aux.run(&mut interconnect).await;
+    // Local patch: the driver's core keeps the same sender for the life of the driver.
+    let core = interconnect.core.clone();
+    let attempt_idx = aux.attempt_idx;
+    let info = aux.info.clone();
+
+    report_panic(aux.run(&mut interconnect), &core, attempt_idx, info).await;
     trace!("WS thread finished.");
+}
+
+/// Runs the WS task's loop, reporting a panic in it to the driver's core.
+///
+/// Local patch: nobody awaits the WS task, so a panic used to end it silently while
+/// the connection looked alive. It is reported as a closure of this attempt, like a
+/// final close code, so the driver drops the connection and fires a disconnect
+/// (`DisconnectReason::Internal`). The core ignores it for an older attempt.
+async fn report_panic(
+    run: impl Future<Output = ()>,
+    core: &Sender<CoreMessage>,
+    attempt_idx: usize,
+    info: ConnectionInfo,
+) {
+    if AssertUnwindSafe(run).catch_unwind().await.is_err() {
+        warn!("WS task panicked; signalling the connection as closed.");
+        drop(core.send(CoreMessage::SignalWsClosure(
+            attempt_idx,
+            info,
+            Some(DisconnectReason::Internal),
+        )));
+    }
 }
 
 /// Converts the heartbeat interval sent by the voice gateway (in milliseconds).
@@ -1241,6 +1271,57 @@ mod tests {
         );
         assert!(outbox.is_empty());
         assert_eq!(current_version(&state), davey::DAVE_PROTOCOL_VERSION);
+    }
+
+    fn info() -> ConnectionInfo {
+        use crate::id::{ChannelId, GuildId, UserId};
+
+        const GUILD_ID: u64 = 3;
+
+        ConnectionInfo {
+            channel_id: ChannelId::new(CHANNEL_ID),
+            endpoint: String::new(),
+            guild_id: GuildId::new(GUILD_ID),
+            session_id: String::new(),
+            token: String::new(),
+            user_id: UserId::new(USER_ID),
+        }
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn panic_is_signalled_as_closure() {
+        const ATTEMPT_IDX: usize = 4;
+
+        let (core, core_rx) = flume::unbounded();
+
+        report_panic(
+            async { panic!("a bug in the WS task") },
+            &core,
+            ATTEMPT_IDX,
+            info(),
+        )
+        .await;
+
+        assert!(matches!(
+            core_rx.try_recv(),
+            Ok(CoreMessage::SignalWsClosure(
+                ATTEMPT_IDX,
+                _,
+                Some(DisconnectReason::Internal)
+            ))
+        ));
+        assert!(core_rx.is_empty());
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn normal_end_is_not_signalled() {
+        let (core, core_rx) = flume::unbounded();
+
+        report_panic(async {}, &core, 0, info()).await;
+
+        assert!(core_rx.is_empty());
     }
 
     #[test]
