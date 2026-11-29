@@ -73,7 +73,9 @@ impl AsyncSeek for AsyncReadOnlySource {
     }
 
     fn poll_complete(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<u64>> {
-        unreachable!()
+        // Local patch: tokio's `AsyncSeekExt::seek` polls this before `start_seek`, so
+        // it was reachable and panicked. Report the seek as unsupported instead.
+        Poll::Ready(Err(IoErrorKind::Unsupported.into()))
     }
 }
 
@@ -92,5 +94,19 @@ impl AsyncMediaSource for AsyncReadOnlySource {
         _offset: u64,
     ) -> Result<Box<dyn AsyncMediaSource>, AudioStreamError> {
         Err(AudioStreamError::Unsupported)
+    }
+}
+
+// Local patch: a seek on the read-only source must fail rather than panic.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncSeekExt;
+
+    #[tokio::test]
+    async fn read_only_source_seek_is_unsupported() {
+        let mut source = AsyncReadOnlySource::new(tokio::io::empty());
+        let err = source.seek(SeekFrom::Start(0)).await.unwrap_err();
+        assert_eq!(err.kind(), IoErrorKind::Unsupported);
     }
 }
