@@ -807,8 +807,11 @@ impl DaveState {
             }
 
             // Upgraded from transport-only encryption
+            // Local patch: `false` keeps accepting unencrypted frames only for the expiry
+            // (10 s), as libdave does. With `true` davey ignores the expiry, so received
+            // plaintext stayed accepted for good after the upgrade.
             if transition_id > 0 && old_version == 0 && new_version != 0 {
-                dave_session.set_passthrough_mode(true, Some(10));
+                dave_session.set_passthrough_mode(false, Some(10));
             }
         }
 
