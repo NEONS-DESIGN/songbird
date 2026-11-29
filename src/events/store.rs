@@ -127,18 +127,19 @@ impl EventStore {
             while i < events.len() {
                 let evt = &mut events[i];
                 // Only remove/readd if the event type changes (i.e., Some AND new != old)
-                if let Some(new_evt_type) = evt.action.act(&ctx).await {
-                    if evt.event == new_evt_type {
+                // Local patch: upstream compared with `==`, so returning the same event
+                // moved the handler into the (taken) Vec that is overwritten below, and
+                // `Some(Event::Cancel)` never removed it. A different event always maps
+                // to another bucket, the timed heap, or is dropped (Cancel).
+                match evt.action.act(&ctx).await {
+                    Some(new_evt_type) if evt.event != new_evt_type => {
                         let mut evt = events.remove(i);
 
                         evt.event = new_evt_type;
                         self.add_event(evt, now);
-                    } else {
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                };
+                    },
+                    _ => i += 1,
+                }
             }
             self.untimed[untimed_event] = events;
         }
@@ -259,5 +260,80 @@ impl GlobalEvents {
         for indices in self.awaiting_tick.values_mut() {
             indices.clear();
         }
+    }
+}
+
+// Local patch: regression tests for handlers that return an event from `act`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct Counter {
+        calls: Arc<AtomicUsize>,
+        ret: Option<Event>,
+    }
+
+    #[async_trait]
+    impl EventHandler for Counter {
+        async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.ret
+        }
+    }
+
+    async fn fire_twice(ret: Option<Event>) -> usize {
+        let event = Event::Track(TrackEvent::End);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut store = EventStore::new_local();
+        store.add_event(
+            EventData::new(
+                event,
+                Counter {
+                    calls: calls.clone(),
+                    ret,
+                },
+            ),
+            Duration::ZERO,
+        );
+
+        for _ in 0..2 {
+            store
+                .process_untimed(
+                    Duration::ZERO,
+                    TrackEvent::End.into(),
+                    EventContext::Track(&[]),
+                )
+                .await;
+        }
+
+        calls.load(Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn handler_returning_none_is_kept() {
+        assert_eq!(fire_twice(None).await, 2);
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn handler_returning_same_event_is_kept() {
+        assert_eq!(fire_twice(Some(Event::Track(TrackEvent::End))).await, 2);
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn handler_returning_cancel_is_removed() {
+        assert_eq!(fire_twice(Some(Event::Cancel)).await, 1);
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn handler_returning_other_event_moves() {
+        assert_eq!(fire_twice(Some(Event::Track(TrackEvent::Play))).await, 1);
     }
 }
