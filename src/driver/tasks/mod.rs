@@ -336,6 +336,12 @@ impl ConnectionRetryData {
                 } else {
                     let reason = Some(DisconnectReason::from(&why));
 
+                    // Local patch: giving up leaves no connection, but the mixer still
+                    // held the old one (and the old WS task's sender, which kept that
+                    // task alive), and kept mixing into it. Drop both, as a disconnect does.
+                    drop(interconnect.mixer.send(MixerMessage::DropConn));
+                    drop(interconnect.mixer.send(MixerMessage::Ws(None)));
+
                     match self.flavour {
                         ConnectionFlavour::Connect(tx) => {
                             // See above.
@@ -392,5 +398,101 @@ pub(crate) fn write_dave_session(
             dave_session.clear_poison();
             (guard, true)
         },
+    }
+}
+
+// Local patch: tests for the driver's core.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        driver::{dave_stats::DaveTxStats, retry::Retry},
+        id::{ChannelId, GuildId, UserId},
+    };
+    use std::num::NonZeroU8;
+
+    const CHANNEL_ID: u64 = 1;
+    const GUILD_ID: u64 = 2;
+    const USER_ID: u64 = 3;
+    const RETRY_LIMIT: NonZeroU8 = NonZeroU8::MIN;
+
+    /// Connection info whose endpoint is not a valid host, so connecting fails at once.
+    fn unreachable_info() -> ConnectionInfo {
+        ConnectionInfo {
+            channel_id: ChannelId::new(CHANNEL_ID),
+            endpoint: "not a host".into(),
+            guild_id: GuildId::new(GUILD_ID),
+            session_id: "session".into(),
+            token: "token".into(),
+            user_id: UserId::new(USER_ID),
+        }
+    }
+
+    /// Builds an `Interconnect` whose channels the test can observe.
+    fn interconnect() -> (
+        Interconnect,
+        Receiver<CoreMessage>,
+        Receiver<EventMessage>,
+        Receiver<MixerMessage>,
+    ) {
+        let (core, core_rx) = flume::unbounded();
+        let (events, events_rx) = flume::unbounded();
+        let (mixer, mixer_rx) = flume::unbounded();
+
+        let interconnect = Interconnect {
+            core,
+            events,
+            mixer,
+            dave_tx_stats: Arc::new(DaveTxStats::default()),
+            global_events: Arc::default(),
+        };
+
+        (interconnect, core_rx, events_rx, mixer_rx)
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn giving_up_reconnecting_drops_the_mixer_connection() {
+        let (mut interconnect, _core_rx, _events_rx, mixer_rx) = interconnect();
+        let config = Config::default().driver_retry(Retry {
+            retry_limit: Some(RETRY_LIMIT),
+            ..Default::default()
+        });
+        let mut attempt_idx = 0;
+        let mut retrying = None;
+
+        // The last retry allowed.
+        let mut progress = ConnectionRetryData::reconnect(unreachable_info(), &mut attempt_idx);
+        progress.attempts = RETRY_LIMIT.get();
+
+        let connection = progress
+            .attempt(&mut retrying, &mut interconnect, &config)
+            .await;
+
+        assert!(connection.is_none());
+        assert!(retrying.is_none());
+        assert!(matches!(mixer_rx.try_recv(), Ok(MixerMessage::DropConn)));
+        assert!(matches!(mixer_rx.try_recv(), Ok(MixerMessage::Ws(None))));
+        assert!(mixer_rx.is_empty());
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn retrying_keeps_the_mixer_connection() {
+        let (mut interconnect, _core_rx, _events_rx, mixer_rx) = interconnect();
+        let config = Config::default().driver_retry(Retry {
+            retry_limit: Some(RETRY_LIMIT),
+            ..Default::default()
+        });
+        let mut attempt_idx = 0;
+        let mut retrying = None;
+
+        let connection = ConnectionRetryData::reconnect(unreachable_info(), &mut attempt_idx)
+            .attempt(&mut retrying, &mut interconnect, &config)
+            .await;
+
+        assert!(connection.is_none());
+        assert!(retrying.is_some());
+        assert!(mixer_rx.is_empty());
     }
 }
