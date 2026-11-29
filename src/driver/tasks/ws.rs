@@ -168,6 +168,19 @@ impl AuxNetwork {
                                 },
                                 _ => false,
                             };
+
+                            // Local patch: a change made while the old socket was dead was
+                            // only recorded, so tell the new socket we are speaking.
+                            if !ws_error && !self.speaking.is_empty() {
+                                ws_error |= match self.send_speaking().await {
+                                    Err(e) => {
+                                        should_reconnect = ws_error_is_not_final(&e);
+                                        ws_reason = Some((&e).into());
+                                        true
+                                    },
+                                    _ => false,
+                                };
+                            }
                         },
                         Ok(WsMessage::ReplaceInterconnect(i)) => {
                             *interconnect = i;
@@ -177,18 +190,17 @@ impl AuxNetwork {
                             next_heartbeat = self.next_heartbeat();
                         },
                         Ok(WsMessage::Speaking(is_speaking)) => {
-                            if self.speaking.contains(SpeakingState::MICROPHONE) != is_speaking && !self.dont_send {
+                            // Local patch: always record the wanted state, even while the
+                            // socket is dead; it is sent once a new socket is installed.
+                            let changed = self.speaking.contains(SpeakingState::MICROPHONE) != is_speaking;
+
+                            if changed {
                                 self.speaking.set(SpeakingState::MICROPHONE, is_speaking);
                                 info!("Changing to {:?}", self.speaking);
+                            }
 
-                                let ssu_status = self.ws_client
-                                    .send_json(&GatewayEvent::from(Speaking {
-                                        delay: Some(0),
-                                        speaking: self.speaking,
-                                        ssrc: self.ssrc,
-                                        user_id: None,
-                                    }))
-                                    .await;
+                            if changed && !self.dont_send {
+                                let ssu_status = self.send_speaking().await;
 
                                 ws_error |= match ssu_status {
                                     Err(e) => {
@@ -252,6 +264,19 @@ impl AuxNetwork {
                 }
             }
         }
+    }
+
+    /// Local patch: sends the current speaking state, shared by changes and by a
+    /// socket swap.
+    async fn send_speaking(&mut self) -> Result<(), WsError> {
+        self.ws_client
+            .send_json(&GatewayEvent::from(Speaking {
+                delay: Some(0),
+                speaking: self.speaking,
+                ssrc: self.ssrc,
+                user_id: None,
+            }))
+            .await
     }
 
     fn next_heartbeat(&self) -> Instant {
