@@ -40,7 +40,7 @@ use std::{
 };
 use tokio::{
     select,
-    time::{sleep_until, Instant},
+    time::{sleep_until, timeout, Instant},
 };
 #[cfg(feature = "tungstenite")]
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -290,14 +290,14 @@ impl AuxNetwork {
     /// Local patch: sends the current speaking state, shared by changes and by a
     /// socket swap.
     async fn send_speaking(&mut self) -> Result<(), WsError> {
-        self.ws_client
-            .send_json(&GatewayEvent::from(Speaking {
-                delay: Some(0),
-                speaking: self.speaking,
-                ssrc: self.ssrc,
-                user_id: None,
-            }))
-            .await
+        let event = GatewayEvent::from(Speaking {
+            delay: Some(0),
+            speaking: self.speaking,
+            ssrc: self.ssrc,
+            user_id: None,
+        });
+
+        send_within(self.heartbeat_interval, self.ws_client.send_json(&event)).await
     }
 
     fn next_heartbeat(&self) -> Instant {
@@ -334,9 +334,12 @@ impl AuxNetwork {
 
         trace!("Sent heartbeat {:?}", self.speaking);
 
-        self.ws_client
-            .send_json(&GatewayEvent::from(Heartbeat { nonce }))
-            .await?;
+        let heartbeat = GatewayEvent::from(Heartbeat { nonce });
+        send_within(
+            self.heartbeat_interval,
+            self.ws_client.send_json(&heartbeat),
+        )
+        .await?;
 
         // Local patch: only a heartbeat actually sent awaits an ACK.
         self.last_heartbeat_nonce = Some(nonce);
@@ -418,11 +421,13 @@ impl AuxNetwork {
 
         let mut sent = 0;
         let mut result = Ok(());
+        let limit = self.heartbeat_interval;
 
         for message in &self.outbox {
             let status = match message {
-                Outgoing::Json(event) => self.ws_client.send_json(event).await,
-                Outgoing::Binary(event) => self.ws_client.send_binary(event).await,
+                Outgoing::Json(event) => send_within(limit, self.ws_client.send_json(event)).await,
+                Outgoing::Binary(event) =>
+                    send_within(limit, self.ws_client.send_binary(event)).await,
             };
 
             match status {
@@ -899,6 +904,22 @@ async fn report_panic(
     }
 }
 
+/// Waits for a send on the websocket for at most `limit`.
+///
+/// Local patch: a send on a half-dead TCP connection may never complete, which
+/// stopped the WS task, and with it the detection of missed heartbeat ACKs. A send
+/// that takes longer than a heartbeat interval (the `limit` passed by the WS task)
+/// is treated as a closure without a status, which resumes the connection.
+async fn send_within(
+    limit: Duration,
+    send: impl Future<Output = Result<(), WsError>>,
+) -> Result<(), WsError> {
+    timeout(limit, send).await.unwrap_or_else(|_| {
+        warn!("Websocket send did not complete within {limit:?}; treating it as closed.");
+        Err(WsError::WsClosed(None))
+    })
+}
+
 /// Converts the heartbeat interval sent by the voice gateway (in milliseconds).
 ///
 /// Local patch: `Duration::from_secs_f64` panics on a negative or non-finite value,
@@ -1326,6 +1347,25 @@ mod tests {
         report_panic(async {}, &core, 0, info()).await;
 
         assert!(core_rx.is_empty());
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn stalled_send_is_a_closure() {
+        const LIMIT: Duration = Duration::from_millis(10);
+
+        let result = send_within(LIMIT, std::future::pending()).await;
+
+        assert!(matches!(result, Err(WsError::WsClosed(None))));
+        assert!(ws_error_is_not_final(&result.unwrap_err()));
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn send_result_is_kept_within_limit() {
+        const LIMIT: Duration = Duration::from_secs(5);
+
+        assert!(send_within(LIMIT, async { Ok(()) }).await.is_ok());
     }
 
     #[test]
