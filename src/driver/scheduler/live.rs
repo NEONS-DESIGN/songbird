@@ -333,12 +333,16 @@ impl Live {
         self.resync_deadline_after_stall(Instant::now());
     }
 
-    /// Local patch: reset the deadline to `now` if it lags more than `MAX_DEADLINE_LAG_STEPS`.
+    /// Local patch: restart the clock from `now` if the deadline lags more than
+    /// `MAX_DEADLINE_LAG_STEPS`.
+    ///
+    /// Called once the deadline has moved on to the next send, so the next send is set one
+    /// timestep after `now`: setting it to `now` sent two packets back-to-back.
     #[inline]
     fn resync_deadline_after_stall(&mut self, now: Instant) {
         let lag = now.saturating_duration_since(self.deadline);
         if lag > TIMESTEP_LENGTH * MAX_DEADLINE_LAG_STEPS {
-            self.deadline = now;
+            self.deadline = now + TIMESTEP_LENGTH;
             self.deadline_resyncs = self.deadline_resyncs.saturating_add(1);
             if self.deadline_resyncs == 1 {
                 warn!(
@@ -815,7 +819,8 @@ mod test {
 
         let stalled = start + TIMESTEP_LENGTH * (MAX_DEADLINE_LAG_STEPS + 1);
         sched.core.resync_deadline_after_stall(stalled);
-        assert_eq!(sched.core.deadline, stalled);
+        // The next packet is sent one timestep later, not at once.
+        assert_eq!(sched.core.deadline, stalled + TIMESTEP_LENGTH);
         assert_eq!(sched.core.deadline_resyncs, 1);
     }
 

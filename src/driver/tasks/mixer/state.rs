@@ -1,5 +1,10 @@
 use crate::{
-    constants::{OPUS_PASSTHROUGH_STRIKE_LIMIT, RESAMPLE_OUTPUT_FRAME_SIZE, SAMPLE_RATE_RAW},
+    constants::{
+        MAX_CONSECUTIVE_DECODE_ERRORS,
+        OPUS_PASSTHROUGH_STRIKE_LIMIT,
+        RESAMPLE_OUTPUT_FRAME_SIZE,
+        SAMPLE_RATE_RAW,
+    },
     driver::tasks::message::*,
     input::{Compose, Input, LiveInput, Metadata, Parsed},
     tracks::{ReadyState, SeekRequest},
@@ -8,7 +13,7 @@ use flume::Receiver;
 use rubato::{Fft, FixedSync, Resampler};
 use std::time::Instant;
 use symphonia::core::errors::Error as SymphoniaError;
-use tracing::warn;
+use tracing::{debug, warn};
 
 pub enum InputState {
     NotReady(Input),
@@ -108,11 +113,19 @@ pub struct DecodeState {
     pub resampler: Option<ResampleState>,
     pub passthrough: Passthrough,
     pub passthrough_violations: u8,
+    /// Local patch: packets in a row which failed to decode.
+    pub decode_errors: u32,
+    /// Local patch: packets skipped since the last report (`take_skipped_packets`).
+    pub skipped_packets: u32,
+    /// Local patch: whether this track has warned about a packet which failed to decode.
+    pub decode_error_warned: bool,
 }
 
 impl DecodeState {
     pub fn reset(&mut self) {
         self.inner_pos = 0;
+        // Local patch: a run of bad packets does not carry over a seek.
+        self.decode_errors = 0;
         // Local patch: clear the resampler's history instead of dropping it, so a seek does
         // not rerun FFT planning on the mixing thread.
         if let Some(rs) = self.resampler.as_mut() {
@@ -139,6 +152,39 @@ impl DecodeState {
         }
     }
 
+    /// Local patch: counts a packet which failed to decode with `DecodeError` (`why`).
+    /// Returns whether to skip it and go on, which is `false` once
+    /// `MAX_CONSECUTIVE_DECODE_ERRORS` packets in a row have failed.
+    ///
+    /// Upstream ended the track on the first such packet, though the decoder can go on with
+    /// the next one.
+    /// Only the first such packet of a track is warned about, so that an input where bad and
+    /// good packets alternate does not flood the log; the count is reported when it ends.
+    pub fn skip_decode_error(&mut self, why: &str) -> bool {
+        self.decode_errors = self.decode_errors.saturating_add(1);
+        self.skipped_packets = self.skipped_packets.saturating_add(1);
+        if self.decode_error_warned {
+            debug!(error = why, "Skipping a packet which failed to decode");
+        } else {
+            self.decode_error_warned = true;
+            warn!(error = why, "Skipping a packet which failed to decode");
+        }
+        self.decode_errors < MAX_CONSECUTIVE_DECODE_ERRORS
+    }
+
+    /// Local patch: marks a packet which decoded to audio, ending a run of bad packets.
+    ///
+    /// Call only for a packet with at least one frame: an empty one does not show that the
+    /// decoder recovered.
+    pub fn note_decode_ok(&mut self) {
+        self.decode_errors = 0;
+    }
+
+    /// Local patch: the packets skipped since the last call (or the start), resetting the count.
+    pub fn take_skipped_packets(&mut self) -> u32 {
+        std::mem::take(&mut self.skipped_packets)
+    }
+
     pub fn record_and_check_passthrough_strike_final(&mut self, fatal: bool) -> bool {
         self.passthrough_violations = self.passthrough_violations.saturating_add(1);
         let blocked = fatal || self.passthrough_violations > OPUS_PASSTHROUGH_STRIKE_LIMIT;
@@ -156,6 +202,9 @@ impl Default for DecodeState {
             resampler: None,
             passthrough: Passthrough::Inactive,
             passthrough_violations: 0,
+            decode_errors: 0,
+            skipped_packets: 0,
+            decode_error_warned: false,
         }
     }
 }
@@ -192,6 +241,33 @@ mod passthrough_tests {
 
         // A second passthrough period must reset the decoder again.
         assert!(state.note_passthrough());
+    }
+
+    // Local patch: bad packets are skipped until too many fail in a row.
+    #[test]
+    fn decode_errors_end_track_only_when_consecutive() {
+        let mut state = DecodeState::default();
+
+        for _ in 1..MAX_CONSECUTIVE_DECODE_ERRORS {
+            assert!(state.skip_decode_error("bad packet"));
+        }
+        state.note_decode_ok();
+        for _ in 1..MAX_CONSECUTIVE_DECODE_ERRORS {
+            assert!(state.skip_decode_error("bad packet"));
+        }
+        assert!(!state.skip_decode_error("bad packet"));
+
+        assert_eq!(
+            state.take_skipped_packets(),
+            2 * MAX_CONSECUTIVE_DECODE_ERRORS - 1
+        );
+        assert_eq!(state.take_skipped_packets(), 0);
+        assert!(state.decode_error_warned);
+
+        // Neither a good packet nor a seek re-arms the warning.
+        state.note_decode_ok();
+        state.reset();
+        assert!(state.decode_error_warned);
     }
 
     #[test]

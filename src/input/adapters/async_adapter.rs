@@ -4,6 +4,8 @@ use flume::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use parking_lot::Mutex;
 use ringbuf::{storage::Heap, traits::*, *};
 use std::{
+    collections::VecDeque,
+    future::Future,
     io::{
         Error as IoError,
         ErrorKind as IoErrorKind,
@@ -55,6 +57,8 @@ impl AsyncAdapterSink {
         let mut seen_bytes = 0;
         // Local patch: consecutive failed reads which were followed by a resume.
         let mut resume_attempts = 0;
+        // Local patch: requests which arrived while a read, seek or length request was waiting.
+        let mut pending_msgs = VecDeque::new();
 
         loop {
             // if read_region is empty, refill from src.
@@ -63,9 +67,26 @@ impl AsyncAdapterSink {
             // else non_block msg acquire.
 
             if !pause_buf_moves {
-                if !hit_end && read_region.is_empty() {
-                    match self.stream.read(&mut inner_buf).await {
-                        Ok(n) => {
+                if !hit_end && read_region.is_empty() && pending_msgs.is_empty() {
+                    // Local patch: also wait on requests, so that a dropped reader ends this
+                    // task even while the source stalls. Upstream waited for the read alone,
+                    // which kept a skipped track's task and source alive until the read
+                    // returned (forever, for a stalled source). A request cancels the read,
+                    // which reads no bytes when cancelled, and is handled first.
+                    let read = tokio::select! {
+                        biased;
+                        req = self.req_rx.recv_async() => match req {
+                            Ok(a) => {
+                                pending_msgs.push_back(a);
+                                None
+                            },
+                            Err(_) => break,
+                        },
+                        res = self.stream.read(&mut inner_buf) => Some(res),
+                    };
+                    match read {
+                        None => {},
+                        Some(Ok(n)) => {
                             read_region = 0..n;
                             if n == 0 {
                                 drop(self.resp_tx.send_async(AdapterResponse::ReadZero).await);
@@ -74,7 +95,7 @@ impl AsyncAdapterSink {
                             seen_bytes += n as u64;
                             resume_attempts = 0;
                         },
-                        Err(read_err) => {
+                        Some(Err(read_err)) => {
                             // Local patch: a source which keeps failing after a resume was
                             // retried forever, and the errors were dropped. Bound the
                             // consecutive attempts, back off between them, and log why
@@ -120,7 +141,9 @@ impl AsyncAdapterSink {
 
             // Local patch: also wait while a seek is in progress. Until the reader sends
             // `SeekCleared`, nothing else can be done, and `try_recv` spun without yielding.
-            let msg = if blocked || hit_end || pause_buf_moves {
+            let msg = if let Some(a) = pending_msgs.pop_front() {
+                a
+            } else if blocked || hit_end || pause_buf_moves {
                 // Local patch: wait on both without allocating a FuturesUnordered on every
                 // wait. Requests come first; an unconsumed wake-up stays stored in `Notify`.
                 tokio::select! {
@@ -142,16 +165,26 @@ impl AsyncAdapterSink {
             match msg {
                 AdapterRequest::Wake => blocked = false,
                 AdapterRequest::ByteLen => {
-                    drop(
-                        self.resp_tx
-                            .send_async(AdapterResponse::ByteLen(self.stream.byte_len().await))
-                            .await,
-                    );
+                    // Local patch: end if the reader goes away while the source is stalled.
+                    let Some(len) =
+                        while_connected(self.stream.byte_len(), &self.req_rx, &mut pending_msgs)
+                            .await
+                    else {
+                        break;
+                    };
+                    drop(self.resp_tx.send_async(AdapterResponse::ByteLen(len)).await);
                 },
                 AdapterRequest::Seek(pos) => {
                     pause_buf_moves = true;
                     drop(self.resp_tx.send_async(AdapterResponse::SeekClear).await);
-                    seek_res = Some(self.stream.seek(pos).await);
+                    // Local patch: end if the reader goes away while the source is stalled.
+                    let Some(res) =
+                        while_connected(self.stream.seek(pos), &self.req_rx, &mut pending_msgs)
+                            .await
+                    else {
+                        break;
+                    };
+                    seek_res = Some(res);
                     // Local patch: bytes read before the seek must not reach the reader.
                     read_region = 0..0;
                     hit_end = false;
@@ -173,6 +206,29 @@ impl AsyncAdapterSink {
                     blocked = false;
                 },
             }
+        }
+    }
+}
+
+/// Local patch: runs `fut` to its end, queueing in `pending` the requests which arrive in the
+/// meantime. Returns `None`, dropping `fut`, if the reader goes away first.
+///
+/// Used for the source's seek and length requests, which (unlike a read) cannot be
+/// cancelled and restarted.
+async fn while_connected<F: Future>(
+    fut: F,
+    req_rx: &Receiver<AdapterRequest>,
+    pending: &mut VecDeque<AdapterRequest>,
+) -> Option<F::Output> {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            out = &mut fut => return Some(out),
+            req = req_rx.recv_async() => match req {
+                Ok(a) => pending.push_back(a),
+                Err(_) => return None,
+            },
         }
     }
 }
@@ -203,6 +259,10 @@ pub struct AsyncAdapterStream {
     // Local patch: how long a read waits for the async half to produce bytes before
     // failing with `TimedOut`. `None` (the default) waits as long as the source does.
     read_timeout: Option<Duration>,
+    // Local patch: set once a seek or length request timed out. Its late reply could be
+    // taken as the reply to a later request, and the reader position and ring buffer are
+    // left mid-seek, so the stream fails every further operation.
+    unusable: AtomicBool,
 }
 
 impl AsyncAdapterStream {
@@ -236,6 +296,7 @@ impl AsyncAdapterStream {
             // Local patch: the reader starts at the beginning of the source.
             pos: 0,
             read_timeout: None,
+            unusable: false.into(),
         };
 
         tokio::spawn(async move {
@@ -251,6 +312,10 @@ impl AsyncAdapterStream {
     ///
     /// Pick a value longer than the source's own worst case for one read (including any
     /// retries), or tracks end early: the timed-out read ends the track.
+    ///
+    /// Seeks and length requests use the same limit. A timed-out seek fails with `TimedOut`
+    /// and leaves the stream unusable (the track then ends with the seek error), and a
+    /// timed-out length request gives no length.
     #[must_use]
     pub fn with_read_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.read_timeout = timeout;
@@ -258,21 +323,31 @@ impl AsyncAdapterStream {
     }
 
     fn handle_messages(&self, op: Operation) -> IoResult<Option<AdapterResponse>> {
+        // Local patch: a seek or length request waits no longer than a read may (if a read
+        // timeout is set). Upstream waited without a limit.
+        let deadline = match op {
+            Operation::Read { deadline, .. } => deadline,
+            Operation::Seek | Operation::Len =>
+                self.read_timeout.map(|timeout| Instant::now() + timeout),
+        };
+
         loop {
-            let msg = if let Operation::Read {
-                block: true,
-                deadline: Some(deadline),
-            } = op
-            {
+            let msg = if let (true, Some(deadline)) = (op.will_block(), deadline) {
                 // Local patch: reads run on the mixer thread, so a stalled source must not
                 // block it (and every other call on it) forever.
                 match self.resp_rx.recv_deadline(deadline) {
                     Ok(msg) => Some(msg),
-                    Err(RecvTimeoutError::Timeout) =>
+                    Err(RecvTimeoutError::Timeout) => {
+                        // Local patch: a read has no reply of its own to be mistaken later,
+                        // so only a timed-out seek or length request spoils the stream.
+                        if !matches!(op, Operation::Read { .. }) {
+                            self.unusable.store(true, Ordering::Relaxed);
+                        }
                         return Err(IoError::new(
                             IoErrorKind::TimedOut,
-                            "Async half produced no bytes in time.",
-                        )),
+                            "Async half did not respond in time.",
+                        ));
+                    },
                     Err(RecvTimeoutError::Disconnected) => None,
                 }
             } else if op.will_block() {
@@ -305,7 +380,10 @@ impl AsyncAdapterStream {
     }
 
     fn check_dropped(&self) -> IoResult<()> {
-        if self.is_dropped_and_clear() {
+        // Local patch: also fail at once after a timed-out seek or length request.
+        if self.unusable.load(Ordering::Relaxed) {
+            Err(unusable_error())
+        } else if self.is_dropped_and_clear() {
             Err(dropped_error())
         } else {
             Ok(())
@@ -316,6 +394,14 @@ impl AsyncAdapterStream {
 // Local patch: shared by `check_dropped` and the seek replies.
 fn dropped_error() -> IoError {
     IoError::new(IoErrorKind::UnexpectedEof, "Async half was dropped.")
+}
+
+// Local patch: returned by every operation after a timed-out seek or length request.
+fn unusable_error() -> IoError {
+    IoError::new(
+        IoErrorKind::TimedOut,
+        "Async half timed out on an earlier request; the stream is no longer usable.",
+    )
 }
 
 // Local patch: replaces the panics on a reply which does not match the request.
@@ -329,6 +415,10 @@ impl Read for AsyncAdapterStream {
         // a zero-length read wait for bytes forever once the async half was blocked.
         if buf.is_empty() {
             return Ok(0);
+        }
+        // Local patch: fail at once after a timed-out seek or length request.
+        if self.unusable.load(Ordering::Relaxed) {
+            return Err(unusable_error());
         }
 
         // Local patch: one deadline bounds all blocking waits of this read (if a read
@@ -350,7 +440,10 @@ impl Read for AsyncAdapterStream {
                     // bytes (and send a message) per read. It can only be waiting on a full
                     // buffer, which every read drains, so it is woken once this or a later
                     // read frees enough space, or at the latest by the WouldBlock path below.
-                    if rb.vacant_len() >= rb.capacity().get() / WAKE_FREE_FRACTION {
+                    // Local patch: once the end is reached, it has nothing left to write.
+                    if !self.finalised.load(Ordering::Relaxed)
+                        && rb.vacant_len() >= rb.capacity().get() / WAKE_FREE_FRACTION
+                    {
                         self.notify_tx.notify_one();
                     }
                     // Local patch: track the reader position for relative seeks.
@@ -358,11 +451,13 @@ impl Read for AsyncAdapterStream {
                     return Ok(n);
                 },
                 Err(e) if e.kind() == IoErrorKind::WouldBlock => {
-                    // receive side must ABSOLUTELY be unblocked here.
-                    self.notify_tx.notify_one();
+                    // Local patch: at the end, the async half wrote everything before
+                    // `ReadZero` and waits for requests: waking it on every read is wasted.
                     if self.finalised.load(Ordering::Relaxed) {
                         return Ok(0);
                     }
+                    // receive side must ABSOLUTELY be unblocked here.
+                    self.notify_tx.notify_one();
                     self.bytes_known_present.store(false, Ordering::Relaxed);
                     self.check_dropped()?;
                 },
@@ -654,6 +749,169 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A source whose reads never complete, which records when it is dropped.
+    struct StalledProbe(Arc<AtomicBool>);
+
+    impl Drop for StalledProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    impl AsyncRead for StalledProbe {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<IoResult<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl AsyncSeek for StalledProbe {
+        fn start_seek(self: std::pin::Pin<&mut Self>, _position: SeekFrom) -> IoResult<()> {
+            Err(IoErrorKind::Unsupported.into())
+        }
+
+        fn poll_complete(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<IoResult<u64>> {
+            std::task::Poll::Ready(Err(IoErrorKind::Unsupported.into()))
+        }
+    }
+
+    #[async_trait]
+    impl AsyncMediaSource for StalledProbe {
+        fn is_seekable(&self) -> bool {
+            false
+        }
+
+        async fn byte_len(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    // Local patch: dropping the reader ends the async half even while its read stalls.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ntest::timeout(10_000)]
+    async fn dropped_reader_ends_stalled_async_half() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream = AsyncAdapterStream::new(Box::new(StalledProbe(dropped.clone())), SMALL_RING);
+        // Let the async half start its read before the reader goes away.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(stream);
+
+        while !dropped.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// A seekable source whose seeks and length requests never complete, which records when
+    /// it is dropped.
+    struct StalledSeekSource(Cursor<Vec<u8>>, Arc<AtomicBool>);
+
+    impl Drop for StalledSeekSource {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::Relaxed);
+        }
+    }
+
+    impl AsyncRead for StalledSeekSource {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<IoResult<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncSeek for StalledSeekSource {
+        fn start_seek(self: std::pin::Pin<&mut Self>, _position: SeekFrom) -> IoResult<()> {
+            Ok(())
+        }
+
+        fn poll_complete(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<IoResult<u64>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[async_trait]
+    impl AsyncMediaSource for StalledSeekSource {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        async fn byte_len(&self) -> Option<u64> {
+            std::future::pending().await
+        }
+    }
+
+    const TEST_REQUEST_TIMEOUT: Duration = Duration::from_millis(200);
+
+    fn stalled_seek_stream() -> (AsyncAdapterStream, Arc<AtomicBool>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let source = StalledSeekSource(Cursor::new(pattern(SHORT_LEN)), dropped.clone());
+        let stream = AsyncAdapterStream::new(Box::new(source), SMALL_RING)
+            .with_read_timeout(Some(TEST_REQUEST_TIMEOUT));
+        (stream, dropped)
+    }
+
+    async fn wait_until_dropped(dropped: &AtomicBool) {
+        while !dropped.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    // Local patch: with a read timeout, a stalled seek fails, every later operation fails
+    // at once, and dropping the reader ends the async half stuck in the seek.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ntest::timeout(10_000)]
+    async fn timed_out_seek_makes_stream_unusable() {
+        let (mut stream, dropped) = stalled_seek_stream();
+        let stream = tokio::task::spawn_blocking(move || {
+            let err = stream.seek(SeekFrom::Start(1)).unwrap_err();
+            assert_eq!(err.kind(), IoErrorKind::TimedOut);
+
+            let started = Instant::now();
+            let mut buf = [0u8; READ_LEN];
+            assert!(stream.read(&mut buf).is_err());
+            assert!(stream.seek(SeekFrom::Start(0)).is_err());
+            assert_eq!(stream.byte_len(), None);
+            assert!(started.elapsed() < TEST_REQUEST_TIMEOUT);
+            stream
+        })
+        .await
+        .unwrap();
+
+        drop(stream);
+        wait_until_dropped(&dropped).await;
+    }
+
+    // Local patch: the same for a stalled length request.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ntest::timeout(10_000)]
+    async fn timed_out_length_request_makes_stream_unusable() {
+        let (mut stream, dropped) = stalled_seek_stream();
+        let stream = tokio::task::spawn_blocking(move || {
+            assert_eq!(stream.byte_len(), None);
+
+            let started = Instant::now();
+            assert!(stream.seek(SeekFrom::Start(1)).is_err());
+            assert!(started.elapsed() < TEST_REQUEST_TIMEOUT);
+            stream
+        })
+        .await
+        .unwrap();
+
+        drop(stream);
+        wait_until_dropped(&dropped).await;
     }
 
     struct FailingSource(Arc<std::sync::atomic::AtomicU32>);

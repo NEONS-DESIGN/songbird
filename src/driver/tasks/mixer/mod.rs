@@ -12,7 +12,7 @@ pub use track::*;
 
 use super::{
     disposal::DisposalThread,
-    error::{Error, Result},
+    error::{Error, Recipient, Result},
     message::*,
     write_dave_session,
 };
@@ -48,6 +48,7 @@ use symphonia::core::{
 };
 use tokio::runtime::Handle;
 use tracing::{error, info, trace, warn};
+use uuid::Uuid;
 
 #[cfg(test)]
 use crate::driver::test_config::{OutputMessage, OutputMode};
@@ -85,6 +86,9 @@ pub struct Mixer {
     dave_buffer: Vec<u8>,
     /// Local patch: consecutive DAVE encryption failures, so only the first one is warned about.
     dave_encrypt_failures: u32,
+    /// Local patch: handlers of tracks added while the event task was dead, by track, for
+    /// `rebuild_tracks` to hand to the restarted task.
+    unsent_track_events: Vec<(Uuid, EventStore)>,
 
     #[cfg(test)]
     pub remaining_loops: Option<u64>,
@@ -192,6 +196,7 @@ impl Mixer {
 
             dave_buffer: Vec::with_capacity(VOICE_PACKET_MAX),
             dave_encrypt_failures: 0,
+            unsent_track_events: Vec::new(),
 
             #[cfg(test)]
             remaining_loops: None,
@@ -428,9 +433,16 @@ impl Mixer {
         let (track, evts, state, handle) = InternalTrack::decompose_track(track);
         self.tracks.push(track);
         self.track_handles.push(handle.clone());
-        self.interconnect
+        // Local patch: if the event task is dead, keep the track's handlers for the restarted
+        // task instead of dropping them with the message.
+        let sent = self
+            .interconnect
             .events
-            .send(EventMessage::AddTrack(evts, state, handle))?;
+            .send(EventMessage::AddTrack(evts, state, handle));
+        if let Err(SendError(EventMessage::AddTrack(evts, _, handle))) = sent {
+            self.unsent_track_events.push((handle.uuid(), evts));
+            return Err(Error::InterconnectFailure(Recipient::Event));
+        }
 
         Ok(())
     }
@@ -439,14 +451,29 @@ impl Mixer {
     #[inline]
     fn rebuild_tracks(&mut self) -> Result<()> {
         for (track, handle) in self.tracks.iter().zip(self.track_handles.iter()) {
-            let evts = EventStore::default();
+            // Local patch: hand over the handlers of a track added while the event task was
+            // dead. The handlers of tracks it already had are kept by the event task itself.
+            let evts = self
+                .unsent_track_events
+                .iter()
+                .position(|(id, _)| *id == handle.uuid())
+                .map(|at| self.unsent_track_events.swap_remove(at).1)
+                .unwrap_or_default();
             let state = track.state();
             let handle = handle.clone();
 
-            self.interconnect
+            let sent = self
+                .interconnect
                 .events
-                .send(EventMessage::AddTrack(evts, state, handle))?;
+                .send(EventMessage::AddTrack(evts, state, handle));
+            if let Err(SendError(EventMessage::AddTrack(evts, _, handle))) = sent {
+                self.unsent_track_events.push((handle.uuid(), evts));
+                return Err(Error::InterconnectFailure(Recipient::Event));
+            }
         }
+
+        // Local patch: what is left belongs to tracks which have since been removed.
+        self.unsent_track_events.clear();
 
         Ok(())
     }
@@ -479,6 +506,7 @@ impl Mixer {
                     &self.thread_pool,
                     &self.config,
                     self.prevent_events,
+                    &self.disposer,
                 ) {
                     track.callbacks.make_playable = Some(callback);
                     if let Some(fail) = e.as_user() {
@@ -660,13 +688,19 @@ impl Mixer {
 
         // Local patch: while DAVE is active and no key is available the frame is withheld
         // anyway, so decide that before spending time on the Opus encode.
+        // The DAVE session is locked once per frame, from this check to the encryption below
+        // (upstream locked it twice), so the key checked is the one used.
         let dave_version = conn.dave_protocol_version.load(Ordering::Relaxed);
-        if dave_version != 0
-            && !write_dave_session(&conn.dave_session)
-                .0
-                .as_ref()
-                .is_some_and(DaveSession::can_encrypt)
+        let mut dave_guard = if dave_version == 0 {
+            None
+        } else {
+            Some(write_dave_session(&conn.dave_session).0)
+        };
+        if dave_guard
+            .as_ref()
+            .is_some_and(|session| !session.as_ref().is_some_and(DaveSession::can_encrypt))
         {
+            drop(dave_guard);
             self.interconnect
                 .dave_tx_stats
                 .record(dave_version, FrameOutcome::Withheld);
@@ -698,13 +732,11 @@ impl Mixer {
 
         // While DAVE is active, a frame is only sent once it can be end-to-end encrypted:
         // receiving clients discard unencrypted frames, and the voice server should not get them.
-        let outcome = if dave_version == 0 {
-            FrameOutcome::Plaintext
-        } else {
+        let outcome = if let Some(session) = dave_guard.as_mut() {
             // Local patch: encrypt into a reused buffer instead of a new Vec per frame, and
             // withhold (instead of panicking) if the result does not fit in the payload.
             let plain = &payload[first_payload_byte..first_payload_byte + payload_len];
-            let result = match write_dave_session(&conn.dave_session).0.as_mut() {
+            let result = match session.as_mut() {
                 Some(dave_session) => dave_session.encrypt_into(
                     MediaType::AUDIO,
                     Codec::OPUS,
@@ -736,7 +768,7 @@ impl Mixer {
                     );
                     FrameOutcome::Withheld
                 },
-                // The key went away since the check above: same as having no key.
+                // davey not ready to encrypt: same as having no key.
                 Err(EncryptError::NotReady) => FrameOutcome::Withheld,
                 Err(e) => {
                     // Dropping the frame keeps the call alive; a persistent failure shows
@@ -745,7 +777,11 @@ impl Mixer {
                     FrameOutcome::Withheld
                 },
             }
+        } else {
+            FrameOutcome::Plaintext
         };
+        // Local patch: unlock before the transport encryption, which does not need it.
+        drop(dave_guard);
         self.interconnect
             .dave_tx_stats
             .record(dave_version, outcome);
@@ -905,6 +941,7 @@ impl Mixer {
                 &self.thread_pool,
                 &self.config,
                 self.prevent_events,
+                &self.disposer,
             );
 
             let (input, mix_state) = match input {
@@ -1096,6 +1133,225 @@ mod mix_buffer_tests {
         tick(&mut muted);
 
         assert_eq!(muted.sample_buffer, reference.sample_buffer);
+    }
+}
+
+// Local patch: the handlers of a track added while the event task is dead are not lost.
+#[cfg(test)]
+mod rebuild_tests {
+    use super::*;
+    use crate::{
+        events::{Event, EventContext, EventData, EventHandler, TrackEvent},
+        tracks::Track,
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::runtime::Runtime;
+
+    struct Counter(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl EventHandler for Counter {
+        async fn act(&self, _ctx: &EventContext<'_>) -> Option<crate::events::Event> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    #[test]
+    fn track_added_while_event_task_is_dead_keeps_its_handlers() {
+        let rt = Runtime::new().unwrap();
+        let (mut mixer, listeners) = Mixer::mock(rt.handle().clone(), false);
+        drop(listeners.1);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let input: Input = vec![0u8; 16].into();
+        let mut track = Track::from(input);
+        track.events.add_event(
+            EventData::new(Event::Track(TrackEvent::End), Counter(calls.clone())),
+            Duration::ZERO,
+        );
+        let (_handle, ctx) = track.into_context();
+        assert!(mixer.add_track(ctx).is_err());
+
+        // What the core does after the failed send: a new event task, then this message.
+        let (events_tx, events_rx) = flume::unbounded();
+        let mut interconnect = mixer.interconnect.clone();
+        interconnect.events = events_tx;
+        let mut packet = [0u8; VOICE_PACKET_MAX];
+        mixer.handle_message(MixerMessage::ReplaceInterconnect(interconnect), &mut packet);
+
+        let Ok(EventMessage::AddTrack(mut store, _, _)) = events_rx.try_recv() else {
+            panic!("the track was not re-added");
+        };
+        rt.block_on(store.process_untimed(
+            Duration::ZERO,
+            TrackEvent::End.into(),
+            EventContext::Track(&[]),
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(mixer.unsent_track_events.is_empty());
+    }
+}
+
+// Local patch: a track whose input preparation dies without a result errors out.
+#[cfg(test)]
+mod dropped_input_tests {
+    use super::*;
+    use crate::{
+        input::{AudioStream, AudioStreamError, Compose},
+        tracks::{ControlError, Track},
+    };
+    use symphonia::core::io::MediaSource;
+    use tokio::runtime::Runtime;
+
+    const MAX_TICKS: usize = 500;
+    const TICK_WAIT: Duration = Duration::from_millis(10);
+
+    struct PanickingCompose;
+
+    #[async_trait::async_trait]
+    impl Compose for PanickingCompose {
+        fn create(&mut self) -> StdResult<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
+            panic!("input creation panic for the test");
+        }
+
+        async fn create_async(
+            &mut self,
+        ) -> StdResult<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
+            panic!("input creation panic for the test");
+        }
+
+        fn should_create_async(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn panicking_input_creation_errors_the_track() {
+        let rt = Runtime::new().unwrap();
+        let (mut mixer, _listeners) = Mixer::mock(rt.handle().clone(), false);
+        let (handle, ctx) = Track::from(Input::Lazy(Box::new(PanickingCompose))).into_context();
+        mixer.add_track(ctx).unwrap();
+        let callback = handle.make_playable();
+
+        let mut packet = [0u8; VOICE_PACKET_MAX];
+        for _ in 0..MAX_TICKS {
+            mixer.audio_commands_events().unwrap();
+            if mixer.tracks.is_empty() {
+                break;
+            }
+            mixer.mix_and_build_packet(&mut packet).unwrap();
+            std::thread::sleep(TICK_WAIT);
+        }
+
+        assert!(mixer.tracks.is_empty());
+        assert!(matches!(
+            callback.result(),
+            Err(ControlError::Play(PlayError::Create(_)))
+        ));
+    }
+}
+
+// Local patch: an input left over by a failed seek is dropped on the disposal thread.
+#[cfg(test)]
+mod failed_seek_tests {
+    use super::*;
+    use crate::{
+        input::{
+            codecs::{get_codec_registry, get_probe},
+            RawAdapter,
+        },
+        test_utils,
+        tracks::Track,
+    };
+    use std::{
+        io::{Cursor, Read, Seek, SeekFrom},
+        sync::{atomic::AtomicBool, Mutex},
+        thread::ThreadId,
+    };
+    use symphonia::core::io::MediaSource;
+    use tokio::runtime::Runtime;
+
+    const MAX_TICKS: usize = 500;
+    const TICK_WAIT: Duration = Duration::from_millis(10);
+
+    /// Fails every seek once `fail_seeks` is set, and records the thread it is dropped on.
+    struct DropProbe {
+        inner: Cursor<Vec<u8>>,
+        fail_seeks: Arc<AtomicBool>,
+        dropped_on: Arc<Mutex<Option<ThreadId>>>,
+    }
+
+    impl Read for DropProbe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for DropProbe {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            if self.fail_seeks.load(Ordering::Relaxed) {
+                Err(std::io::ErrorKind::Other.into())
+            } else {
+                self.inner.seek(pos)
+            }
+        }
+    }
+
+    impl MediaSource for DropProbe {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            *self.dropped_on.lock().unwrap() = Some(std::thread::current().id());
+        }
+    }
+
+    #[test]
+    fn input_of_failed_seek_is_not_dropped_on_mixer_thread() {
+        let rt = Runtime::new().unwrap();
+        let (mut mixer, _listeners) = Mixer::mock(rt.handle().clone(), false);
+
+        let fail_seeks = Arc::new(AtomicBool::new(false));
+        let dropped_on = Arc::new(Mutex::new(None));
+        let probe = DropProbe {
+            inner: Cursor::new(test_utils::make_sine(10 * STEREO_FRAME_SIZE, true)),
+            fail_seeks: fail_seeks.clone(),
+            dropped_on: dropped_on.clone(),
+        };
+        let input: Input = RawAdapter::new(probe, 48_000, 2).into();
+        let Input::Live(live, _) = input else {
+            panic!("test input is not live");
+        };
+        let parsed = live.promote(get_codec_registry(), get_probe()).unwrap();
+        fail_seeks.store(true, Ordering::Relaxed);
+
+        let (handle, ctx) = Track::from(Input::Live(parsed, None)).into_context();
+        mixer.add_track(ctx).unwrap();
+        drop(handle.seek(Duration::from_millis(100)));
+
+        let mut packet = [0u8; VOICE_PACKET_MAX];
+        for _ in 0..MAX_TICKS {
+            mixer.audio_commands_events().unwrap();
+            if mixer.tracks.is_empty() && dropped_on.lock().unwrap().is_some() {
+                break;
+            }
+            mixer.mix_and_build_packet(&mut packet).unwrap();
+            std::thread::sleep(TICK_WAIT);
+        }
+
+        let dropped_on = *dropped_on.lock().unwrap();
+        assert!(mixer.tracks.is_empty());
+        assert!(dropped_on.is_some());
+        assert_ne!(dropped_on, Some(std::thread::current().id()));
     }
 }
 

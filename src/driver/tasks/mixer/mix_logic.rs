@@ -57,6 +57,8 @@ pub fn mix_symph_indiv(
     mut opus_slot: Option<&mut [u8]>,
 ) -> (MixType, MixStatus) {
     let mut samples_written = 0;
+    // Local patch: packets skipped in this call, which is bounded.
+    let mut skipped_here = 0;
     let mut resample_in_progress = false;
     let mut track_status = MixStatus::Live;
     let codec_type = input.decoder.codec_params().codec;
@@ -89,8 +91,11 @@ pub fn mix_symph_indiv(
                     // However, a frame that's bigger than the target buffer is an instant block.
                     let buf_size_fatal = buf.len() >= slot.len();
 
+                    // Local patch: a 20ms packet which does not fit is also a fatal violation.
+                    // Upstream sent every 20ms packet to `write_all` unchecked, which panicked
+                    // the mixer once the packet was larger than the slot.
                     if match sample_ct {
-                        Some(Ok(MONO_FRAME_SIZE)) => true,
+                        Some(Ok(MONO_FRAME_SIZE)) if !buf_size_fatal => true,
                         _ => !local_state.record_and_check_passthrough_strike_final(buf_size_fatal),
                     } {
                         slot.write_all(buf)
@@ -101,13 +106,27 @@ pub fn mix_symph_indiv(
                 }
             }
 
-            input
-                .decoder
-                .decode(&pkt)
-                .map_err(|e| {
+            match input.decoder.decode(&pkt) {
+                Ok(decoded) => {
+                    if decoded.frames() > 0 {
+                        local_state.note_decode_ok();
+                    }
+                    Some(decoded)
+                },
+                // Local patch: skip a packet the decoder rejects, unless too many in a row do.
+                // Past the limit for one call, finish this frame with what was mixed.
+                Err(SymphoniaError::DecodeError(why)) if local_state.skip_decode_error(why) => {
+                    skipped_here += 1;
+                    if skipped_here < MAX_CONSECUTIVE_DECODE_ERRORS {
+                        continue;
+                    }
+                    None
+                },
+                Err(e) => {
                     track_status = e.into();
-                })
-                .ok()
+                    None
+                },
+            }
         } else {
             track_status = MixStatus::Ended;
             None
@@ -141,9 +160,10 @@ pub fn mix_symph_indiv(
                 let ratio = (out_len as f32) / (resample_scratch.frames() as f32);
                 let out_samples = (ratio * (in_len as f32)).round() as usize;
 
-                mix_resampled(&rs.out_buf, symph_mix, samples_written, volume);
+                let mixed = mix_resampled(&rs.out_buf, symph_mix, samples_written, volume);
 
-                samples_written += out_samples;
+                // Local patch: never count more than was mixed into the frame.
+                samples_written += out_samples.min(mixed);
             }
 
             break;
@@ -264,6 +284,14 @@ pub fn mix_symph_indiv(
             let samples_marched = mix_resampled(&rs.out_buf, symph_mix, samples_written, volume);
 
             samples_written += samples_marched;
+        }
+    }
+
+    // Local patch: report the skipped packets once the stream ends or fails.
+    if !matches!(track_status, MixStatus::Live) {
+        let skipped = local_state.take_skipped_packets();
+        if skipped != 0 {
+            info!(skipped, "Skipped packets which failed to decode");
         }
     }
 
@@ -399,7 +427,12 @@ fn mix_resampled(
     dest_pos: usize,
     volume: f32,
 ) -> usize {
-    let mix_ct = source[0].len();
+    // Local patch: stop at the end of the frame. A chunk is one resampler output (half a
+    // frame), so this only cuts one which starts mid-frame: e.g. when a stream switches
+    // from 48 kHz to another rate within a frame. Upstream sliced past the end and panicked.
+    let mix_ct = source[0]
+        .len()
+        .min(target.frames().saturating_sub(dest_pos));
 
     let target_chans = target.spec().channels().count();
     let target_mono = target_chans == 1;
@@ -481,6 +514,78 @@ where
     len
 }
 
+// Local patch: Opus passthrough of packets too large for the output slot.
+#[cfg(all(test, feature = "cached"))]
+mod passthrough_tests {
+    use super::*;
+    use crate::{
+        input::{
+            cached::Compressed,
+            codecs::{get_codec_registry, get_probe},
+            Input,
+            LiveInput,
+            RawAdapter,
+        },
+        test_utils,
+    };
+    use opus2::Bitrate;
+    use std::io::Cursor;
+    use symphonia::core::audio::layouts::CHANNEL_LAYOUT_STEREO;
+    use tokio::runtime::Runtime;
+
+    /// Smaller than any Opus packet of the test input.
+    const TINY_SLOT: usize = 2;
+
+    fn opus_input() -> Parsed {
+        let rt = Runtime::new().unwrap();
+        let floats = test_utils::make_sine(6 * STEREO_FRAME_SIZE, true);
+        let input: Input = RawAdapter::new(Cursor::new(floats), 48_000, 2).into();
+        let mut src = rt.block_on(async move {
+            Compressed::new(input, Bitrate::Bits(128_000))
+                .await
+                .expect("These parameters are well-defined.")
+        });
+        src.raw.load_all();
+
+        match Input::from(src) {
+            Input::Live(live, _) => match live.promote(get_codec_registry(), get_probe()) {
+                Ok(LiveInput::Parsed(p)) => p,
+                _ => panic!("test input failed to parse"),
+            },
+            Input::Lazy(_) => panic!("test input is not live"),
+        }
+    }
+
+    #[test]
+    fn oversized_20ms_packet_is_decoded_not_passed_through() {
+        let mut input = opus_input();
+        let mut state = DecodeState::default();
+        let mut mix = AudioBuffer::<f32>::new(
+            AudioSpec::new(SAMPLE_RATE_RAW as u32, CHANNEL_LAYOUT_STEREO),
+            MONO_FRAME_SIZE,
+        );
+        mix.render_silence(Some(MONO_FRAME_SIZE));
+        let mut scratch = AudioBuffer::<f32>::new(
+            AudioSpec::new(SAMPLE_RATE_RAW as u32, CHANNEL_LAYOUT_STEREO),
+            MONO_FRAME_SIZE,
+        );
+        let mut slot = [0u8; TINY_SLOT];
+
+        let (mix_type, status) = mix_symph_indiv(
+            &mut mix,
+            &mut scratch,
+            &mut input,
+            &mut state,
+            1.0,
+            Some(&mut slot[..]),
+        );
+
+        assert!(matches!(status, MixStatus::Live));
+        assert!(matches!(mix_type, MixType::MixedPcm(_)));
+        assert!(state.passthrough == Passthrough::Block);
+    }
+}
+
 // Local patch: resampling of inputs that used to panic the mixing thread.
 #[cfg(test)]
 mod resample_tests {
@@ -490,9 +595,17 @@ mod resample_tests {
         Input,
         LiveInput,
     };
-    use symphonia::core::audio::layouts::CHANNEL_LAYOUT_STEREO;
+    use symphonia::core::{
+        audio::layouts::CHANNEL_LAYOUT_STEREO,
+        codecs::{
+            audio::{AudioCodecParameters, AudioDecoder, FinalizeResult},
+            CodecInfo,
+        },
+        packet::PacketRef,
+    };
 
     const FRAMES_TO_MIX: usize = 5;
+    const FLAKY_INPUT_SECONDS: usize = 10;
 
     /// Builds a 16-bit WAVE_FORMAT_EXTENSIBLE file holding a quiet ramp.
     fn wav_bytes(rate: u32, chans: u16, frames: usize) -> Vec<u8> {
@@ -562,6 +675,103 @@ mod resample_tests {
         }
     }
 
+    /// Wraps a decoder, failing with `DecodeError` the packets `fail` picks (by index).
+    struct FlakyDecoder {
+        inner: Box<dyn AudioDecoder>,
+        fail: fn(usize) -> bool,
+        calls: usize,
+    }
+
+    impl AudioDecoder for FlakyDecoder {
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+
+        fn codec_info(&self) -> &CodecInfo {
+            self.inner.codec_info()
+        }
+
+        fn codec_params(&self) -> &AudioCodecParameters {
+            self.inner.codec_params()
+        }
+
+        fn decode_ref(
+            &mut self,
+            packet: &PacketRef<'_>,
+        ) -> StdResult<GenericAudioBufferRef<'_>, SymphoniaError> {
+            let call = self.calls;
+            self.calls += 1;
+            if (self.fail)(call) {
+                Err(SymphoniaError::DecodeError("bad packet for the test"))
+            } else {
+                self.inner.decode_ref(packet)
+            }
+        }
+
+        fn finalize(&mut self) -> FinalizeResult {
+            self.inner.finalize()
+        }
+
+        fn last_decoded(&self) -> GenericAudioBufferRef<'_> {
+            self.inner.last_decoded()
+        }
+    }
+
+    fn flaky_input(fail: fn(usize) -> bool) -> Parsed {
+        // Long enough to hold more packets than the error limit.
+        let input = parsed(wav_bytes(
+            SAMPLE_RATE_RAW as u32,
+            2,
+            FLAKY_INPUT_SECONDS * SAMPLE_RATE_RAW,
+        ));
+        Parsed {
+            decoder: Box::new(FlakyDecoder {
+                inner: input.decoder,
+                fail,
+                calls: 0,
+            }),
+            ..input
+        }
+    }
+
+    // Local patch: a packet which fails to decode is skipped, not the end of the track.
+    #[test]
+    fn alternating_decode_errors_keep_the_track_live() {
+        let mut input = flaky_input(|call| call % 2 == 0);
+        let mut state = DecodeState::default();
+        let mut mix = stereo_buffer();
+        let mut scratch = stereo_buffer();
+
+        for _ in 0..FRAMES_TO_MIX {
+            mix.clear();
+            mix.render_silence(Some(MONO_FRAME_SIZE));
+            let (mix_type, status) =
+                mix_symph_indiv(&mut mix, &mut scratch, &mut input, &mut state, 1.0, None);
+
+            assert!(matches!(status, MixStatus::Live));
+            assert_eq!(mix_type, MixType::MixedPcm(MONO_FRAME_SIZE));
+        }
+    }
+
+    // Local patch: too many bad packets in a row end the track, within one call.
+    #[test]
+    fn consecutive_decode_errors_end_the_track() {
+        let mut input = flaky_input(|_| true);
+        let mut state = DecodeState::default();
+        let mut mix = stereo_buffer();
+        let mut scratch = stereo_buffer();
+        mix.render_silence(Some(MONO_FRAME_SIZE));
+
+        let (_, status) =
+            mix_symph_indiv(&mut mix, &mut scratch, &mut input, &mut state, 1.0, None);
+
+        assert!(matches!(
+            status,
+            MixStatus::Errored(SymphoniaError::DecodeError(_))
+        ));
+        assert_eq!(state.decode_errors, MAX_CONSECUTIVE_DECODE_ERRORS);
+    }
+
     #[test]
     fn resamples_more_than_two_channels() {
         assert_mixes_full_frames(44_100, 6);
@@ -570,6 +780,19 @@ mod resample_tests {
     #[test]
     fn resamples_above_96khz() {
         assert_mixes_full_frames(192_000, 2);
+    }
+
+    #[test]
+    fn resampled_chunk_is_cut_at_end_of_frame() {
+        const DEST_POS: usize = 600;
+
+        let mut mix = stereo_buffer();
+        mix.render_silence(Some(MONO_FRAME_SIZE));
+        let chunk = vec![vec![1.0f32; RESAMPLE_OUTPUT_FRAME_SIZE]; 2];
+
+        let mixed = mix_resampled(&chunk, &mut mix, DEST_POS, 1.0);
+
+        assert_eq!(mixed, MONO_FRAME_SIZE - DEST_POS);
     }
 
     #[test]
