@@ -1,6 +1,7 @@
 //! Local patch: tests for the WS task against a local WebSocket server: replies
 //! held while the socket is dead, missed heartbeat ACKs, the speaking state after
-//! a socket swap, and closures that resume instead of ending the task.
+//! a socket swap (including a stop made while the socket was dead), and closures
+//! that resume instead of ending the task.
 
 use super::{runner, AuxNetwork};
 use crate::{
@@ -310,7 +311,7 @@ async fn speaking_changed_while_dead_is_resent() {
 
 #[tokio::test]
 #[ntest::timeout(10_000)]
-async fn empty_or_unchanged_speaking_is_not_resent() {
+async fn speaking_stopped_while_dead_is_resent_once() {
     let (client, mut old_server) = socket_pair().await;
     let task = spawn_task(client, IDLE_HEARTBEAT_MS);
 
@@ -323,12 +324,18 @@ async fn empty_or_unchanged_speaking_is_not_resent() {
     old_server.close(None).await.unwrap();
     expect_reconnect(&task).await;
 
-    // Stopped while dead, then "stopped" again: nothing to tell the new socket.
+    // Stopped while dead, then "stopped" again: the gateway was last told we were
+    // speaking, so the new socket is told we stopped, once.
     task.tx.send(WsMessage::Speaking(false)).unwrap();
     task.tx.send(WsMessage::Speaking(false)).unwrap();
     let mut server = swap_socket(&task).await;
 
-    // An empty state sent at the swap would arrive before this change.
+    assert!(is_speaking(
+        &recv(&mut server).await,
+        SpeakingState::empty()
+    ));
+    assert_silent(&mut server).await;
+
     task.tx.send(WsMessage::Speaking(true)).unwrap();
     assert!(is_speaking(
         &recv(&mut server).await,
@@ -337,6 +344,22 @@ async fn empty_or_unchanged_speaking_is_not_resent() {
 
     // Unchanged, so not sent again.
     task.tx.send(WsMessage::Speaking(true)).unwrap();
+    assert_silent(&mut server).await;
+}
+
+#[tokio::test]
+#[ntest::timeout(10_000)]
+async fn unannounced_silence_is_not_resent() {
+    let (client, old_server) = socket_pair().await;
+    let task = spawn_task(client, IDLE_HEARTBEAT_MS);
+
+    drop(old_server);
+    expect_reconnect(&task).await;
+
+    // Never spoke, and "stopped" while dead: nothing to tell the new socket.
+    task.tx.send(WsMessage::Speaking(false)).unwrap();
+    let mut server = swap_socket(&task).await;
+
     assert_silent(&mut server).await;
 }
 

@@ -65,6 +65,9 @@ pub(crate) struct AuxNetwork {
     heartbeat_interval: Duration,
 
     speaking: SpeakingState,
+    // Local patch: the speaking state last sent successfully, i.e. the one the voice
+    // gateway knows. A change made while the socket was dead differs from it.
+    announced_speaking: SpeakingState,
     last_heartbeat_nonce: Option<u64>,
     // Local patch: heartbeats in a row sent while the previous one was unacked.
     missed_acks: u32,
@@ -109,6 +112,7 @@ impl AuxNetwork {
             heartbeat_interval: heartbeat_interval_from_millis(heartbeat_interval),
 
             speaking: SpeakingState::empty(),
+            announced_speaking: SpeakingState::empty(),
             last_heartbeat_nonce: None,
             missed_acks: 0,
 
@@ -187,8 +191,10 @@ impl AuxNetwork {
                             };
 
                             // Local patch: a change made while the old socket was dead was
-                            // only recorded, so tell the new socket we are speaking.
-                            if !ws_error && !self.speaking.is_empty() {
+                            // only recorded, so tell the new socket we are speaking, or that
+                            // we stopped if the gateway was last told we were speaking.
+                            let unannounced = self.speaking != self.announced_speaking;
+                            if !ws_error && (!self.speaking.is_empty() || unannounced) {
                                 ws_error |= match self.send_speaking().await {
                                     Err(e) => {
                                         should_reconnect = ws_error_is_not_final(&e);
@@ -297,7 +303,10 @@ impl AuxNetwork {
             user_id: None,
         });
 
-        send_within(self.heartbeat_interval, self.ws_client.send_json(&event)).await
+        send_within(self.heartbeat_interval, self.ws_client.send_json(&event)).await?;
+        self.announced_speaking = self.speaking;
+
+        Ok(())
     }
 
     fn next_heartbeat(&self) -> Instant {
