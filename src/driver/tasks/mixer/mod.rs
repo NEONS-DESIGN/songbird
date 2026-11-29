@@ -1184,6 +1184,65 @@ mod rebuild_tests {
     }
 }
 
+// Local patch: a track whose input preparation dies without a result errors out.
+#[cfg(test)]
+mod dropped_input_tests {
+    use super::*;
+    use crate::{
+        input::{AudioStream, AudioStreamError, Compose},
+        tracks::{ControlError, Track},
+    };
+    use symphonia::core::io::MediaSource;
+    use tokio::runtime::Runtime;
+
+    const MAX_TICKS: usize = 500;
+    const TICK_WAIT: Duration = Duration::from_millis(10);
+
+    struct PanickingCompose;
+
+    #[async_trait::async_trait]
+    impl Compose for PanickingCompose {
+        fn create(&mut self) -> StdResult<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
+            panic!("input creation panic for the test");
+        }
+
+        async fn create_async(
+            &mut self,
+        ) -> StdResult<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
+            panic!("input creation panic for the test");
+        }
+
+        fn should_create_async(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn panicking_input_creation_errors_the_track() {
+        let rt = Runtime::new().unwrap();
+        let (mut mixer, _listeners) = Mixer::mock(rt.handle().clone(), false);
+        let (handle, ctx) = Track::from(Input::Lazy(Box::new(PanickingCompose))).into_context();
+        mixer.add_track(ctx).unwrap();
+        let callback = handle.make_playable();
+
+        let mut packet = [0u8; VOICE_PACKET_MAX];
+        for _ in 0..MAX_TICKS {
+            mixer.audio_commands_events().unwrap();
+            if mixer.tracks.is_empty() {
+                break;
+            }
+            mixer.mix_and_build_packet(&mut packet).unwrap();
+            std::thread::sleep(TICK_WAIT);
+        }
+
+        assert!(mixer.tracks.is_empty());
+        assert!(matches!(
+            callback.result(),
+            Err(ControlError::Play(PlayError::Create(_)))
+        ));
+    }
+}
+
 // Local patch: seeking far beyond what symphonia can represent is rejected, not a panic.
 #[cfg(test)]
 mod seek_tests {
