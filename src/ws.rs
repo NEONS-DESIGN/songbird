@@ -65,14 +65,22 @@ impl WsStream {
         let ws_message = match timeout(TIMEOUT, self.0.next()).await {
             Ok(Some(Ok(v))) => Some(v),
             Ok(Some(Err(e))) => return Err(e.into()),
-            Ok(None) | Err(_) => None,
+            // Local patch: a finished stream yields `None` forever, so report it as a
+            // closure instead of a timeout; callers looping on `Ok(None)` would spin.
+            Ok(None) => return Err(Error::WsClosed(None)),
+            Err(_) => None,
         };
 
         convert_ws_message(ws_message)
     }
 
     pub(crate) async fn recv_event_no_timeout(&mut self) -> Result<Option<Event>> {
-        convert_ws_message(self.0.try_next().await?)
+        // Local patch: a finished stream is a closure, not an empty message. Otherwise
+        // the WS task polls the ended stream in a loop without ever yielding.
+        match self.0.try_next().await? {
+            Some(message) => convert_ws_message(Some(message)),
+            None => Err(Error::WsClosed(None)),
+        }
     }
 
     pub(crate) async fn send_json(&mut self, value: &Event) -> Result<()> {
@@ -157,8 +165,9 @@ pub(crate) fn convert_ws_message(message: Option<Message>) -> Result<Option<Even
                 })
                 .ok());
         },
-        Some(Message::Close(Some(frame))) => {
-            return Err(Error::WsClosed(Some(frame)));
+        // Local patch: a close frame without a status is a closure too.
+        Some(Message::Close(frame)) => {
+            return Err(Error::WsClosed(frame));
         },
         // Ping/Pong message behaviour is internally handled by tungstenite.
         _ => return Ok(None),
