@@ -1077,6 +1077,29 @@ mod tests {
         assert!(dave_session.read().unwrap().is_some());
     }
 
+    #[test]
+    #[ntest::timeout(10_000)]
+    fn reinit_error_keeps_the_cause() {
+        const UNSUPPORTED_VERSION: NonZeroU16 = NonZeroU16::MAX;
+
+        let dave_session = RwLock::new(None);
+
+        let result = reinit_or_create_dave_session(
+            &dave_session,
+            UNSUPPORTED_VERSION,
+            USER_ID,
+            CHANNEL_ID,
+            None,
+        );
+
+        assert!(matches!(
+            result,
+            Err(DaveReinitError::Init(
+                davey::errors::InitError::UnsupportedProtocolVersion(_)
+            ))
+        ));
+    }
+
     // Local patch: tests for `DaveState`, which runs without a websocket.
 
     const TRANSITION_ID: u16 = 7;

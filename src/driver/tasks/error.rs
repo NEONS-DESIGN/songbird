@@ -109,37 +109,62 @@ impl From<WsError> for Error {
     }
 }
 
+// Local patch: each variant keeps davey's error, so that the logged failure shows
+// its cause.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DaveReinitError {
-    Init,
-    Reinit,
-    Reset,
-    CreateKeyPackage,
+    Init(davey::errors::InitError),
+    Reinit(davey::errors::ReinitError),
+    Reset(davey::errors::ResetError),
+    CreateKeyPackage(davey::errors::CreateKeyPackageError),
     // Local patch: no `Ws` variant. The DAVE handling queues its replies, and the WS
     // task reports send errors itself.
 }
 
+// Local patch: shows the cause, which is also given as the source.
+impl std::fmt::Display for DaveReinitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Init(e) => write!(f, "failed to create the DAVE session: {e}"),
+            Self::Reinit(e) => write!(f, "failed to reinitialise the DAVE session: {e}"),
+            Self::Reset(e) => write!(f, "failed to reset the DAVE session: {e}"),
+            Self::CreateKeyPackage(e) => write!(f, "failed to create a DAVE key package: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for DaveReinitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Init(e) => e,
+            Self::Reinit(e) => e,
+            Self::Reset(e) => e,
+            Self::CreateKeyPackage(e) => e,
+        })
+    }
+}
+
 impl From<davey::errors::InitError> for DaveReinitError {
-    fn from(_e: davey::errors::InitError) -> Self {
-        Self::Init
+    fn from(e: davey::errors::InitError) -> Self {
+        Self::Init(e)
     }
 }
 
 impl From<davey::errors::ReinitError> for DaveReinitError {
-    fn from(_e: davey::errors::ReinitError) -> Self {
-        Self::Reinit
+    fn from(e: davey::errors::ReinitError) -> Self {
+        Self::Reinit(e)
     }
 }
 
 impl From<davey::errors::ResetError> for DaveReinitError {
-    fn from(_e: davey::errors::ResetError) -> Self {
-        Self::Reset
+    fn from(e: davey::errors::ResetError) -> Self {
+        Self::Reset(e)
     }
 }
 
 impl From<davey::errors::CreateKeyPackageError> for DaveReinitError {
-    fn from(_e: davey::errors::CreateKeyPackageError) -> Self {
-        Self::CreateKeyPackage
+    fn from(e: davey::errors::CreateKeyPackageError) -> Self {
+        Self::CreateKeyPackage(e)
     }
 }
