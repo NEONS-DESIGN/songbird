@@ -288,8 +288,11 @@ fn failed_commit_is_rejected_and_not_pending() {
         "got {outbox:?}"
     );
     assert!(!state.pending_transitions.contains_key(&TRANSITION_ID));
+    assert_eq!(current_version(&state), 0);
 
-    // A late execution of the rejected transition changes nothing.
+    // A late execution of the rejected transition gives no key. The others now use
+    // the negotiated version, so it is used too, and frames are withheld instead of
+    // sent in plaintext.
     let outbox = process(&mut state, execute());
 
     assert!(outbox.is_empty());
@@ -411,6 +414,7 @@ fn replaced_session_keeps_external_sender() {
     let mut outbox = Vec::new();
     assert!(state.recover_lost_session(&mut outbox));
     let key_package = only_key_package(&outbox);
+    assert_eq!(current_version(&state), 0);
 
     // The new session knows the external sender, so it can be welcomed.
     let outbox = process(&mut state, welcome_from_creator(&sender, &key_package));
@@ -457,6 +461,28 @@ fn external_sender_before_first_session_is_used() {
     let outbox = process(&mut state, welcome_from_creator(&sender, &key_package));
 
     assert!(is_ready_for(&outbox, TRANSITION_ID), "got {outbox:?}");
+
+    let outbox = process(&mut state, execute());
+
+    assert!(outbox.is_empty());
+    assert_eq!(current_version(&state), protocol_version());
+    assert!(can_encrypt(&state));
+}
+
+#[test]
+#[ntest::timeout(10_000)]
+fn upgrade_stays_plaintext_until_executed() {
+    let sender = TestExternalSender::new(CHANNEL_ID);
+    let (mut state, key_package) = joined_state(&sender);
+    state.recognize_users(&[UserId(OTHER_USER_ID)]);
+
+    // The first epoch (opcode 24) leaves the version the mixer reads at 0.
+    assert_eq!(current_version(&state), 0);
+
+    let outbox = process(&mut state, welcome_from_creator(&sender, &key_package));
+
+    assert!(is_ready_for(&outbox, TRANSITION_ID), "got {outbox:?}");
+    assert_eq!(current_version(&state), 0);
 
     let outbox = process(&mut state, execute());
 

@@ -455,6 +455,12 @@ pub(crate) enum Outgoing {
 pub(crate) struct DaveState {
     session: Arc<RwLock<Option<davey::DaveSession>>>,
     protocol_version: Arc<AtomicU16>,
+    // Local patch: the version being negotiated, which the session is built for.
+    // The first epoch (opcode 24) only changes this one: the shared
+    // `protocol_version`, which the mixer reads to choose between plaintext and
+    // E2EE, changes once a transition is executed (opcode 22). Until then frames are
+    // sent as before, instead of being withheld for want of a key.
+    negotiated_version: u16,
     pending_transitions: HashMap<u16, u16>,
     recognized_user_ids: HashSet<UserId>,
     user_id: u64,
@@ -478,10 +484,12 @@ impl DaveState {
         let mut recognized_user_ids = HashSet::new();
 
         recognized_user_ids.insert(UserId(user_id));
+        let negotiated_version = protocol_version.load(Ordering::Relaxed);
 
         Self {
             session,
             protocol_version,
+            negotiated_version,
             pending_transitions: HashMap::new(),
             recognized_user_ids,
             user_id,
@@ -565,8 +573,8 @@ impl DaveState {
                 self.execute_transition(ev.transition_id);
             },
             GatewayEvent::DavePrepareEpoch(ev) if ev.epoch == 1 => {
-                self.protocol_version
-                    .store(ev.protocol_version, Ordering::Relaxed);
+                // Local patch: the shared version only changes on execution.
+                self.negotiated_version = ev.protocol_version;
                 if let Err(e) = self.reinit(outbox) {
                     warn!(error = ?e, "failed to reinitialize DAVE session");
                 }
@@ -651,12 +659,12 @@ impl DaveState {
 
     /// Local patch: starts over if the session was destroyed, here or by the mixer
     /// (which sets it to `None` and clears the poison). A missing session while the
-    /// protocol version is not 0 therefore counts as destroyed too. Returns whether
-    /// it started over.
+    /// negotiated protocol version is not 0 therefore counts as destroyed too.
+    /// Returns whether it started over.
     pub(crate) fn recover_lost_session(&mut self, outbox: &mut Vec<Outgoing>) -> bool {
         let missing = self.write_session().is_none();
 
-        if missing && self.protocol_version.load(Ordering::Relaxed) != 0 {
+        if missing && self.negotiated_version != 0 {
             self.session_lost = true;
         }
 
@@ -744,7 +752,8 @@ impl DaveState {
     /// Prepares the transition announced with a commit or welcome we accepted,
     /// and tells the voice gateway we are ready for it (unless its ID is 0).
     fn prepare_joined_transition(&mut self, transition_id: u16, outbox: &mut Vec<Outgoing>) {
-        let protocol_version = self.protocol_version.load(Ordering::Relaxed);
+        // Local patch: the group joined is the one of the negotiated version.
+        let protocol_version = self.negotiated_version;
 
         // Local patch: never say we are ready for a transition we failed to prepare.
         if !self.prepare_transition(transition_id, protocol_version) {
@@ -770,7 +779,8 @@ impl DaveState {
         // yet frames are withheld (fail closed).
         self.pending_transitions.retain(|_, version| *version != 0);
 
-        let protocol_version = self.protocol_version.load(Ordering::Relaxed);
+        // Local patch: build the session for the version being negotiated.
+        let protocol_version = self.negotiated_version;
 
         if let Some(dave_protocol_version) = NonZeroU16::new(protocol_version) {
             let key_package = reinit_or_create_dave_session(
@@ -795,11 +805,13 @@ impl DaveState {
     fn execute_transition(&mut self, transition_id: u16) {
         let Some(new_version) = self.pending_transitions.get(&transition_id).copied() else {
             warn!("Received DaveExecuteTransition for unknown transition ID {transition_id}");
+            self.adopt_negotiated_upgrade();
             return;
         };
         let old_version = self.protocol_version.load(Ordering::Relaxed);
 
         self.protocol_version.store(new_version, Ordering::Relaxed);
+        self.negotiated_version = new_version;
 
         if let Some(ref mut dave_session) = *self.write_session() {
             // davey already applied transition 0 while preparing it.
@@ -826,6 +838,23 @@ impl DaveState {
         }
 
         self.pending_transitions.remove(&transition_id);
+    }
+
+    /// Local patch: on the execution of a transition we did not prepare (e.g. we
+    /// rejected its commit) while a non-zero version is being negotiated, the others
+    /// have moved to that version without us. Use it anyway, so that frames are
+    /// withheld until we are added back (fail closed) instead of sent in plaintext.
+    fn adopt_negotiated_upgrade(&mut self) {
+        let current_version = self.protocol_version.load(Ordering::Relaxed);
+
+        if self.negotiated_version != 0 && self.negotiated_version != current_version {
+            warn!(
+                "Using DAVE protocol version {} without a key until added back",
+                self.negotiated_version
+            );
+            self.protocol_version
+                .store(self.negotiated_version, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1102,7 +1131,9 @@ mod tests {
         );
 
         assert!(matches!(outbox.as_slice(), [m] if is_key_package(m)));
-        assert_eq!(current_version(&state), davey::DAVE_PROTOCOL_VERSION);
+        // Local patch: frames stay plaintext until the transition is executed.
+        assert_eq!(current_version(&state), 0);
+        assert_eq!(state.negotiated_version, davey::DAVE_PROTOCOL_VERSION);
         assert!(state.session.read().unwrap().is_some());
     }
 
