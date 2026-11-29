@@ -194,17 +194,9 @@ async fn runner(
                             connection = Some(conn);
                             false
                         },
-                        Err(ConnectionError::InterconnectFailure(_)) => {
-                            interconnect.restart_volatile_internals();
-
-                            match conn.reconnect(&config).await {
-                                Ok(()) => {
-                                    connection = Some(conn);
-                                    false
-                                },
-                                _ => true,
-                            }
-                        },
+                        // Local patch: a resume only fails to reach the WS task. Restarting
+                        // the event task would not revive it, and would drop every global
+                        // event handler (e.g. DriverDisconnect), so do a full reconnect.
                         _ => true,
                     };
 
