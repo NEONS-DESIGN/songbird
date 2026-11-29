@@ -26,10 +26,6 @@ use tokio::{
 };
 use tracing::warn;
 
-// Local patch: how long a read on the sync half waits for the async half to produce
-// bytes before failing with `TimedOut`.
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
-
 // Local patch: how many times in a row the async half recreates a failing source.
 const MAX_RESUME_ATTEMPTS: u32 = 5;
 
@@ -204,6 +200,9 @@ pub struct AsyncAdapterStream {
     // the ring buffer contents (and its own buffer), so relative seeks must be resolved
     // here rather than in the async source.
     pos: u64,
+    // Local patch: how long a read waits for the async half to produce bytes before
+    // failing with `TimedOut`. `None` (the default) waits as long as the source does.
+    read_timeout: Option<Duration>,
 }
 
 impl AsyncAdapterStream {
@@ -236,6 +235,7 @@ impl AsyncAdapterStream {
             notify_tx,
             // Local patch: the reader starts at the beginning of the source.
             pos: 0,
+            read_timeout: None,
         };
 
         tokio::spawn(async move {
@@ -243,6 +243,18 @@ impl AsyncAdapterStream {
         });
 
         stream
+    }
+
+    /// Local patch: fails a read with `TimedOut` once the async half has produced no bytes
+    /// for `timeout`, instead of blocking the reading (mixer) thread for as long as the
+    /// source stalls. `None` (the default) keeps waiting.
+    ///
+    /// Pick a value longer than the source's own worst case for one read (including any
+    /// retries), or tracks end early: the timed-out read ends the track.
+    #[must_use]
+    pub fn with_read_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.read_timeout = timeout;
+        self
     }
 
     fn handle_messages(&self, op: Operation) -> IoResult<Option<AdapterResponse>> {
@@ -319,14 +331,15 @@ impl Read for AsyncAdapterStream {
             return Ok(0);
         }
 
-        // Local patch: one deadline bounds all blocking waits of this read.
+        // Local patch: one deadline bounds all blocking waits of this read (if a read
+        // timeout is set).
         let mut deadline = None;
 
         loop {
             let block = !(self.bytes_known_present.load(Ordering::Relaxed)
                 || self.finalised.load(Ordering::Relaxed));
-            if block {
-                deadline.get_or_insert_with(|| Instant::now() + READ_TIMEOUT);
+            if block && deadline.is_none() {
+                deadline = self.read_timeout.map(|timeout| Instant::now() + timeout);
             }
             drop(self.handle_messages(Operation::Read { block, deadline })?);
 
@@ -628,9 +641,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ntest::timeout(20_000)]
+    #[ntest::timeout(10_000)]
     async fn stalled_read_times_out() {
-        let mut stream = AsyncAdapterStream::new(Box::new(StalledSource), SMALL_RING);
+        const TEST_READ_TIMEOUT: Duration = Duration::from_millis(500);
+
+        let mut stream = AsyncAdapterStream::new(Box::new(StalledSource), SMALL_RING)
+            .with_read_timeout(Some(TEST_READ_TIMEOUT));
         tokio::task::spawn_blocking(move || {
             let mut buf = [0u8; READ_LEN];
             let err = stream.read(&mut buf).unwrap_err();
