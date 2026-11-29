@@ -654,8 +654,15 @@ impl DaveState {
         if let Some(ref mut dave_session) = *self.write_session() {
             // davey already applied transition 0 while preparing it.
             if transition_id > 0 {
-                if let Err(e) = dave_session.execute_transition(transition_id) {
-                    warn!(error = ?e, "failed to execute DAVE transition {transition_id}");
+                match dave_session.execute_transition(transition_id) {
+                    Ok(true) => {},
+                    // Local patch: davey had nothing prepared, so the key did not change.
+                    Ok(false) => {
+                        warn!("DAVE transition {transition_id} was not prepared in the session");
+                    },
+                    Err(e) => {
+                        warn!(error = ?e, "failed to execute DAVE transition {transition_id}");
+                    },
                 }
             }
 
