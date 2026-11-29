@@ -898,6 +898,10 @@ fn reinit_or_create_dave_session(
     }
 }
 
+// Local patch: tests that need a real MLS group.
+#[cfg(test)]
+mod dave_group_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

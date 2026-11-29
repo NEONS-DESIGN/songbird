@@ -71,6 +71,10 @@ enum-map = "3"
 byteorder = "1"
 criterion = "0.8"
 ntest = "0.10.0"
+# 試験の中で DAVE の MLS のグループを作るため (davey と同じ版にそろえ、二重にビルドしない)
+openmls = "=0.9.2"
+openmls_basic_credential = "0.6"
+openmls_rust_crypto = "0.6"
 # 試験の中だけ reqwest に暗号プロバイダを持たせる (本体の rustls 機能は rustls-no-provider のため)。依存先の dev-dependencies は利用側のビルドに入らない
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 symphonia = { version = "0.6", features = ["aac", "isomp4", "mp3"] }
