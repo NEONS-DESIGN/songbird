@@ -61,7 +61,7 @@ where
         Flag::Bool(value) => Ok(value),
         Flag::Int(value) => from_int(value),
         Flag::Float(value) => from_float(value),
-        Flag::Text(text) => {
+        Flag::Text(text) =>
             if let Ok(value) = text.to_lowercase().parse::<bool>() {
                 Ok(value)
             } else if let Ok(value) = text.parse::<i64>() {
@@ -69,9 +69,10 @@ where
             } else if let Ok(value) = text.parse::<f64>() {
                 from_float(value)
             } else {
-                Err(D::Error::custom(format!("Could not parse a bool from {text:?}")))
-            }
-        },
+                Err(D::Error::custom(format!(
+                    "Could not parse a bool from {text:?}"
+                )))
+            },
     }
 }
 
@@ -214,12 +215,18 @@ fn apply_tags(tag_map: HashMap<String, String>, dest: &mut AuxMetadata) {
 
 impl Output {
     pub fn into_aux_metadata(self) -> AuxMetadata {
-        let duration = self.format.duration.map(Duration::from_secs_f64);
-        let start_time = self
+        // Local patch: the start time was built from the duration. Also, ffprobe may
+        // report negative, NaN or infinite values, on which `from_secs_f64` panics.
+        let duration = self
             .format
             .duration
+            .and_then(|v| Duration::try_from_secs_f64(v).ok());
+        let start_time = self
+            .format
+            .start_time
+            .filter(|v| v.is_finite())
             .map(|v| v.max(0.0))
-            .map(Duration::from_secs_f64);
+            .and_then(|v| Duration::try_from_secs_f64(v).ok());
 
         let mut out = AuxMetadata {
             start_time,
@@ -260,9 +267,22 @@ mod tests {
 
     fn disposition_json(values: [&str; 17]) -> String {
         let names = [
-            "default", "dub", "original", "comment", "lyrics", "karaoke", "forced",
-            "hearing_impaired", "visual_impaired", "clean_effects", "attached_pic",
-            "timed_thumbnails", "captions", "descriptions", "metadata", "dependent",
+            "default",
+            "dub",
+            "original",
+            "comment",
+            "lyrics",
+            "karaoke",
+            "forced",
+            "hearing_impaired",
+            "visual_impaired",
+            "clean_effects",
+            "attached_pic",
+            "timed_thumbnails",
+            "captions",
+            "descriptions",
+            "metadata",
+            "dependent",
             "still_image",
         ];
         let fields: Vec<String> = names
@@ -288,6 +308,33 @@ mod tests {
         assert_eq!(format.duration, Some(3.0));
         assert_eq!(format.size, Some(1024));
         assert_eq!(format.bit_rate, Some(128_000));
+    }
+
+    fn aux_metadata_of(start_time: &str, duration: &str) -> AuxMetadata {
+        let json = format!(
+            r#"{{"streams":[],"format":{}}}"#,
+            format_json(start_time, duration, "null", "null")
+        );
+        serde_json::from_str::<Output>(&json)
+            .unwrap()
+            .into_aux_metadata()
+    }
+
+    // Local patch: the start time comes from the start time, not the duration, and
+    // values which `Duration` cannot hold are dropped rather than panicking.
+    #[test]
+    fn aux_metadata_times_are_read_safely() {
+        let meta = aux_metadata_of("1.5", "10");
+        assert_eq!(meta.start_time, Some(Duration::from_millis(1500)));
+        assert_eq!(meta.duration, Some(Duration::from_secs(10)));
+
+        let meta = aux_metadata_of("-0.5", r#""-3""#);
+        assert_eq!(meta.start_time, Some(Duration::ZERO));
+        assert_eq!(meta.duration, None);
+
+        let meta = aux_metadata_of(r#""NaN""#, r#""inf""#);
+        assert_eq!(meta.start_time, None);
+        assert_eq!(meta.duration, None);
     }
 
     #[test]
