@@ -36,6 +36,10 @@ const MAX_RESUME_ATTEMPTS: u32 = 5;
 // Local patch: extra wait added before each further resume attempt.
 const RESUME_BACKOFF: Duration = Duration::from_millis(100);
 
+// Local patch: after a successful read, the async half is woken only once at least
+// 1/WAKE_FREE_FRACTION of the ring buffer is free.
+const WAKE_FREE_FRACTION: usize = 4;
+
 struct AsyncAdapterSink {
     bytes_in: HeapProd<u8>,
     req_rx: Receiver<AdapterRequest>,
@@ -326,7 +330,13 @@ impl Read for AsyncAdapterStream {
             let mut rb = self.bytes_out.lock();
             match rb.read(buf) {
                 Ok(n) => {
-                    self.notify_tx.notify_one();
+                    // Local patch: waking the async half on every read made it write a few
+                    // bytes (and send a message) per read. It can only be waiting on a full
+                    // buffer, which every read drains, so it is woken once this or a later
+                    // read frees enough space, or at the latest by the WouldBlock path below.
+                    if rb.vacant_len() >= rb.capacity().get() / WAKE_FREE_FRACTION {
+                        self.notify_tx.notify_one();
+                    }
                     // Local patch: track the reader position for relative seeks.
                     self.pos += n as u64;
                     return Ok(n);
@@ -685,6 +695,27 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resumes.load(Ordering::Relaxed), MAX_RESUME_ATTEMPTS);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ntest::timeout(10_000)]
+    async fn small_reads_drain_whole_stream() {
+        const ODD_READ_LEN: usize = 7;
+        let (mut stream, data) = make_stream(LONG_LEN);
+        tokio::task::spawn_blocking(move || {
+            let mut all = Vec::with_capacity(LONG_LEN);
+            let mut buf = [0u8; ODD_READ_LEN];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(all, data);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
