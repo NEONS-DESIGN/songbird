@@ -1,6 +1,6 @@
 use crate::tracks::{ReadyState, SeekRequest};
 use std::result::Result as StdResult;
-use symphonia::core::errors::Error as SymphError;
+use symphonia::core::errors::{Error as SymphError, SeekErrorKind};
 
 use super::*;
 
@@ -352,6 +352,19 @@ impl<'a> InternalTrack {
         // might be a little topsy turvy: rethink me.
         let SeekRequest { time, callback } = request;
 
+        // Local patch: a seek target beyond what symphonia's `Time` can hold (e.g. close to
+        // `Duration::MAX`) used to panic the mixer thread. Reject it on the callback instead,
+        // leaving the track as it was.
+        let backseek_needed = time < self.position;
+        let Some(time) = Time::try_from_secs_f64(time.as_secs_f64()) else {
+            drop(
+                callback.send(Err(PlayError::Seek(Arc::new(SymphError::SeekError(
+                    SeekErrorKind::OutOfRange,
+                ))))),
+            );
+            return;
+        };
+
         self.callbacks.seek = Some(callback);
         if !prevent_events {
             drop(interconnect.events.send(EventMessage::ChangeState(
@@ -359,11 +372,6 @@ impl<'a> InternalTrack {
                 TrackStateChange::Ready(ReadyState::Preparing),
             )));
         }
-
-        let backseek_needed = time < self.position;
-
-        let time = Time::try_from_secs_f64(time.as_secs_f64())
-            .expect("a finite number with the integer part not exceeding `i64::MIN` or `i64::MAX`");
 
         let mut ts = SeekTo::Time {
             time,

@@ -1109,3 +1109,27 @@ mod mix_buffer_tests {
         assert_eq!(muted.sample_buffer, reference.sample_buffer);
     }
 }
+
+// Local patch: seeking far beyond what symphonia can represent is rejected, not a panic.
+#[cfg(test)]
+mod seek_tests {
+    use super::*;
+    use crate::tracks::{ControlError, ReadyState};
+    use tokio::runtime::Runtime;
+
+    #[test]
+    fn unrepresentable_seek_fails_on_callback() {
+        let rt = Runtime::new().unwrap();
+        let ((mut mixer, _listeners), handle) =
+            Mixer::test_with_float_unending(rt.handle().clone(), false);
+
+        let callback = handle.seek(Duration::MAX);
+        mixer.audio_commands_events().unwrap();
+
+        assert!(matches!(
+            callback.result(),
+            Err(ControlError::Play(PlayError::Seek(_)))
+        ));
+        assert_eq!(mixer.tracks[0].input.ready_state(), ReadyState::Playable);
+    }
+}
