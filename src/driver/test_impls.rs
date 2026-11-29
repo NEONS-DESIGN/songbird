@@ -53,6 +53,7 @@ impl Mixer {
             events: event_tx,
             mixer: mix_tx,
             dave_tx_stats: Default::default(),
+            global_events: Arc::default(),
         };
 
         // Scheduler must be created from a Tokio context...

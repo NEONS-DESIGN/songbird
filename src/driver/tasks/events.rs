@@ -4,11 +4,18 @@ use crate::{
     tracks::{ReadyState, TrackHandle, TrackState},
 };
 use flume::Receiver;
+use std::sync::Arc;
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, instrument, trace};
 
-#[instrument(skip(evt_rx))]
-pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
-    let mut global = GlobalEvents::default();
+/// Local patch: `global` is shared with the `Interconnect`, so a task restarted after this
+/// one died keeps the global handlers. The lock is taken once for the task's lifetime (no
+/// per-message cost); a dead task releases it, including when it panicked.
+#[instrument(skip(evt_rx, global))]
+pub(crate) async fn runner(evt_rx: Receiver<EventMessage>, global: Arc<AsyncMutex<GlobalEvents>>) {
+    let mut global = global.lock_owned().await;
+    // Track indices from a previous task refer to its own track list, which is rebuilt.
+    global.awaiting_tick.clear();
 
     let mut events: Vec<EventStore> = vec![];
     let mut states: Vec<TrackState> = vec![];
@@ -136,4 +143,59 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>) {
     }
 
     trace!("Event thread exited.");
+}
+
+// Local patch: global handlers survive a restart of the event task.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        events::{CoreContext, CoreEvent, Event, EventContext, EventData, EventHandler},
+        model::{id::UserId, payload::ClientDisconnect},
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counter(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl EventHandler for Counter {
+        async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    fn client_disconnect() -> EventMessage {
+        EventMessage::FireCoreEvent(CoreContext::ClientDisconnect(ClientDisconnect {
+            user_id: UserId(1),
+        }))
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn restarted_task_keeps_global_handlers() {
+        let global = Arc::<AsyncMutex<GlobalEvents>>::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let (tx, rx) = flume::unbounded();
+        let first = tokio::spawn(runner(rx, global.clone()));
+        tx.send(EventMessage::AddGlobalEvent(EventData::new(
+            Event::Core(CoreEvent::ClientDisconnect),
+            Counter(calls.clone()),
+        )))
+        .unwrap();
+        tx.send(client_disconnect()).unwrap();
+        tx.send(EventMessage::Poison).unwrap();
+        first.await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // A new task on the same shared store, as `restart_volatile_internals` does.
+        let (tx, rx) = flume::unbounded();
+        let second = tokio::spawn(runner(rx, global));
+        tx.send(client_disconnect()).unwrap();
+        tx.send(EventMessage::Poison).unwrap();
+        second.await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
 }

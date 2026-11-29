@@ -12,10 +12,10 @@ mod ws;
 pub use self::udp_rx::*;
 pub use self::{core::*, disposal::*, events::*, mixer::*, ws::*};
 
-use crate::driver::dave_stats::DaveTxStats;
+use crate::{driver::dave_stats::DaveTxStats, events::GlobalEvents};
 use flume::Sender;
 use std::sync::Arc;
-use tokio::spawn;
+use tokio::{spawn, sync::Mutex as AsyncMutex};
 use tracing::trace;
 
 #[derive(Clone, Debug)]
@@ -24,6 +24,9 @@ pub struct Interconnect {
     pub events: Sender<EventMessage>,
     pub mixer: Sender<MixerMessage>,
     pub(crate) dave_tx_stats: Arc<DaveTxStats>,
+    // Local patch: the global event handlers live outside the event task, so that a
+    // restarted task (after the old one died) keeps the user's handlers.
+    pub(crate) global_events: Arc<AsyncMutex<GlobalEvents>>,
 }
 
 impl Interconnect {
@@ -43,9 +46,10 @@ impl Interconnect {
 
         self.events = evt_tx;
 
+        let global_events = self.global_events.clone();
         spawn(async move {
             trace!("Event processor restarted.");
-            super::events::runner(evt_rx).await;
+            super::events::runner(evt_rx, global_events).await;
             trace!("Event processor finished.");
         });
 

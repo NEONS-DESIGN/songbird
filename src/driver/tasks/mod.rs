@@ -48,10 +48,12 @@ fn start_internals(
 ) -> Interconnect {
     let (evt_tx, evt_rx) = flume::unbounded();
     let (mix_tx, mix_rx) = flume::unbounded();
+    let global_events = Arc::default();
 
+    let task_global_events = Arc::clone(&global_events);
     spawn(async move {
         trace!("Event processor started.");
-        events::runner(evt_rx).await;
+        events::runner(evt_rx, task_global_events).await;
         trace!("Event processor finished.");
     });
 
@@ -60,6 +62,7 @@ fn start_internals(
         events: evt_tx,
         mixer: mix_tx,
         dave_tx_stats,
+        global_events,
     };
 
     config.get_scheduler().new_mixer(config, ic.clone(), mix_rx);
