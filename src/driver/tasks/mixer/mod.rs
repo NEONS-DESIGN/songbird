@@ -506,6 +506,7 @@ impl Mixer {
                     &self.thread_pool,
                     &self.config,
                     self.prevent_events,
+                    &self.disposer,
                 ) {
                     track.callbacks.make_playable = Some(callback);
                     if let Some(fail) = e.as_user() {
@@ -932,6 +933,7 @@ impl Mixer {
                 &self.thread_pool,
                 &self.config,
                 self.prevent_events,
+                &self.disposer,
             );
 
             let (input, mix_state) = match input {
@@ -1240,6 +1242,108 @@ mod dropped_input_tests {
             callback.result(),
             Err(ControlError::Play(PlayError::Create(_)))
         ));
+    }
+}
+
+// Local patch: an input left over by a failed seek is dropped on the disposal thread.
+#[cfg(test)]
+mod failed_seek_tests {
+    use super::*;
+    use crate::{
+        input::{
+            codecs::{get_codec_registry, get_probe},
+            RawAdapter,
+        },
+        test_utils,
+        tracks::Track,
+    };
+    use std::{
+        io::{Cursor, Read, Seek, SeekFrom},
+        sync::{atomic::AtomicBool, Mutex},
+        thread::ThreadId,
+    };
+    use symphonia::core::io::MediaSource;
+    use tokio::runtime::Runtime;
+
+    const MAX_TICKS: usize = 500;
+    const TICK_WAIT: Duration = Duration::from_millis(10);
+
+    /// Fails every seek once `fail_seeks` is set, and records the thread it is dropped on.
+    struct DropProbe {
+        inner: Cursor<Vec<u8>>,
+        fail_seeks: Arc<AtomicBool>,
+        dropped_on: Arc<Mutex<Option<ThreadId>>>,
+    }
+
+    impl Read for DropProbe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for DropProbe {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            if self.fail_seeks.load(Ordering::Relaxed) {
+                Err(std::io::ErrorKind::Other.into())
+            } else {
+                self.inner.seek(pos)
+            }
+        }
+    }
+
+    impl MediaSource for DropProbe {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            *self.dropped_on.lock().unwrap() = Some(std::thread::current().id());
+        }
+    }
+
+    #[test]
+    fn input_of_failed_seek_is_not_dropped_on_mixer_thread() {
+        let rt = Runtime::new().unwrap();
+        let (mut mixer, _listeners) = Mixer::mock(rt.handle().clone(), false);
+
+        let fail_seeks = Arc::new(AtomicBool::new(false));
+        let dropped_on = Arc::new(Mutex::new(None));
+        let probe = DropProbe {
+            inner: Cursor::new(test_utils::make_sine(10 * STEREO_FRAME_SIZE, true)),
+            fail_seeks: fail_seeks.clone(),
+            dropped_on: dropped_on.clone(),
+        };
+        let input: Input = RawAdapter::new(probe, 48_000, 2).into();
+        let Input::Live(live, _) = input else {
+            panic!("test input is not live");
+        };
+        let parsed = live.promote(get_codec_registry(), get_probe()).unwrap();
+        fail_seeks.store(true, Ordering::Relaxed);
+
+        let (handle, ctx) = Track::from(Input::Live(parsed, None)).into_context();
+        mixer.add_track(ctx).unwrap();
+        drop(handle.seek(Duration::from_millis(100)));
+
+        let mut packet = [0u8; VOICE_PACKET_MAX];
+        for _ in 0..MAX_TICKS {
+            mixer.audio_commands_events().unwrap();
+            if mixer.tracks.is_empty() && dropped_on.lock().unwrap().is_some() {
+                break;
+            }
+            mixer.mix_and_build_packet(&mut packet).unwrap();
+            std::thread::sleep(TICK_WAIT);
+        }
+
+        let dropped_on = *dropped_on.lock().unwrap();
+        assert!(mixer.tracks.is_empty());
+        assert!(dropped_on.is_some());
+        assert_ne!(dropped_on, Some(std::thread::current().id()));
     }
 }
 

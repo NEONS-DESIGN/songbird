@@ -174,6 +174,9 @@ impl<'a> InternalTrack {
     /// Readies the requested input state.
     ///
     /// Returns the usable version of the audio if available, and whether the track should be deleted.
+    ///
+    /// Local patch: `disposer` takes the input left over by a failed seek, as dropping it may
+    /// block (e.g. a child process being killed and waited on).
     pub(crate) fn get_or_ready_input(
         &'a mut self,
         id: usize,
@@ -181,6 +184,7 @@ impl<'a> InternalTrack {
         pool: &BlockyTaskPool,
         config: &Arc<Config>,
         prevent_events: bool,
+        disposer: &DisposalThread,
     ) -> StdResult<(&'a mut Parsed, &'a mut DecodeState), InputReadyingError> {
         let input = &mut self.input;
         let mix_state = &mut self.mix_state;
@@ -300,13 +304,19 @@ impl<'a> InternalTrack {
                                         unreachable!()
                                     }
                                 } else {
+                                    // Local patch: not dropped on the mixing thread.
+                                    disposer.dispose(DisposalMessage::Input(Box::new(parsed), rec));
                                     Err(InputReadyingError::Seeking(
                                         SymphError::Unsupported("Track had no recorded time base.")
                                             .into(),
                                     ))
                                 }
                             },
-                            Err(e) => Err(InputReadyingError::Seeking(e)),
+                            Err(e) => {
+                                // Local patch: not dropped on the mixing thread.
+                                disposer.dispose(DisposalMessage::Input(Box::new(parsed), rec));
+                                Err(InputReadyingError::Seeking(e))
+                            },
                         }
                     },
                     Ok(MixerInputResultMessage::CreateErr(e)) =>
