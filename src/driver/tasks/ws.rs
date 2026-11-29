@@ -43,6 +43,10 @@ use tokio::{
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tracing::{debug, info, instrument, trace, warn};
 
+/// Local patch: heartbeats in a row left without an ACK before the socket is
+/// treated as dead and resumed.
+const MAX_MISSED_HEARTBEAT_ACKS: u32 = 2;
+
 pub(crate) struct AuxNetwork {
     rx: Receiver<WsMessage>,
     ws_client: WsStream,
@@ -53,6 +57,8 @@ pub(crate) struct AuxNetwork {
 
     speaking: SpeakingState,
     last_heartbeat_nonce: Option<u64>,
+    // Local patch: heartbeats in a row sent while the previous one was unacked.
+    missed_acks: u32,
 
     attempt_idx: usize,
     info: ConnectionInfo,
@@ -95,6 +101,7 @@ impl AuxNetwork {
 
             speaking: SpeakingState::empty(),
             last_heartbeat_nonce: None,
+            missed_acks: 0,
 
             attempt_idx,
             info,
@@ -142,6 +149,9 @@ impl AuxNetwork {
                             self.ws_client = *data;
                             next_heartbeat = self.next_heartbeat();
                             self.dont_send = false;
+                            // Local patch: the old socket's heartbeat can no longer be acked.
+                            self.last_heartbeat_nonce = None;
+                            self.missed_acks = 0;
 
                             // Local patch: send the replies held while the old socket was dead.
                             ws_error |= match self.flush_outbox().await {
@@ -246,18 +256,38 @@ impl AuxNetwork {
         // Discord have suddenly, mysteriously, started rejecting
         // ints-as-strings. Keep JS happy here, I suppose...
         const JS_MAX_INT: u64 = (1u64 << 53) - 1;
+
+        // Local patch: nothing is sent on a dead socket, so no ACK can be missed.
+        if self.dont_send {
+            return Ok(());
+        }
+
+        // Local patch: a socket that stopped answering heartbeats is dead even if it
+        // was never closed, so resume instead of waiting forever.
+        if let Some(nonce) = self.last_heartbeat_nonce {
+            self.missed_acks += 1;
+
+            if self.missed_acks >= MAX_MISSED_HEARTBEAT_ACKS {
+                warn!(
+                    "No ACK for {} heartbeats in a row (last nonce {nonce}); reconnecting.",
+                    self.missed_acks
+                );
+                return Err(WsError::WsClosed(None));
+            }
+        }
+
         let nonce_range =
             Uniform::new(0, JS_MAX_INT).expect("uniform range is finite and nonempty");
         let nonce = rand::rng().sample(nonce_range);
-        self.last_heartbeat_nonce = Some(nonce);
 
         trace!("Sent heartbeat {:?}", self.speaking);
 
-        if !self.dont_send {
-            self.ws_client
-                .send_json(&GatewayEvent::from(Heartbeat { nonce }))
-                .await?;
-        }
+        self.ws_client
+            .send_json(&GatewayEvent::from(Heartbeat { nonce }))
+            .await?;
+
+        // Local patch: only a heartbeat actually sent awaits an ACK.
+        self.last_heartbeat_nonce = Some(nonce);
 
         Ok(())
     }
@@ -298,6 +328,9 @@ impl AuxNetwork {
                 self.dave.recognize_users(&ev.user_ids);
             },
             GatewayEvent::HeartbeatAck(ev) => {
+                // Local patch: any ACK shows the socket is alive.
+                self.missed_acks = 0;
+
                 if let Some(nonce) = self.last_heartbeat_nonce.take() {
                     if ev.nonce == nonce {
                         trace!("Heartbeat ACK received.");
