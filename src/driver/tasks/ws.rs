@@ -502,22 +502,12 @@ impl AuxNetwork {
         let protocol_version = self.dave_protocol_version.load(Ordering::Relaxed);
 
         if let Some(dave_protocol_version) = NonZeroU16::new(protocol_version) {
-            let user_id = self.info.user_id.get();
-            let channel_id = self.info.channel_id.get();
-
-            let key_package =
-                if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
-                    dave_session.reinit(dave_protocol_version, user_id, channel_id, None)?;
-                    dave_session.create_key_package()?
-                } else {
-                    let mut dave_session =
-                        davey::DaveSession::new(dave_protocol_version, user_id, channel_id, None)?;
-                    let key_package = dave_session.create_key_package()?;
-
-                    *self.dave_session.write().unwrap() = Some(dave_session);
-
-                    key_package
-                };
+            let key_package = reinit_or_create_dave_session(
+                &self.dave_session,
+                dave_protocol_version,
+                self.info.user_id.get(),
+                self.info.channel_id.get(),
+            )?;
 
             self.ws_client
                 .send_binary(&GatewayEvent::DaveMlsKeyPackage(DaveMlsKeyPackage {
@@ -593,5 +583,71 @@ fn ws_error_is_not_final(err: &WsError) -> bool {
             debug!("Error sending/receiving ws {:?}.", e);
             true
         },
+    }
+}
+
+/// Reinitialises the shared DAVE session, or creates it if there is none, and
+/// returns a fresh key package to announce.
+fn reinit_or_create_dave_session(
+    dave_session: &RwLock<Option<davey::DaveSession>>,
+    dave_protocol_version: NonZeroU16,
+    user_id: u64,
+    channel_id: u64,
+) -> Result<Vec<u8>, DaveReinitError> {
+    // Local patch: take the write lock once. The guard of an `if let` scrutinee
+    // lives until the end of its `else` block, so locking again there deadlocked.
+    let mut guard = dave_session.write().unwrap();
+
+    if let Some(ref mut session) = *guard {
+        session.reinit(dave_protocol_version, user_id, channel_id, None)?;
+        Ok(session.create_key_package()?)
+    } else {
+        let mut session =
+            davey::DaveSession::new(dave_protocol_version, user_id, channel_id, None)?;
+        let key_package = session.create_key_package()?;
+
+        *guard = Some(session);
+
+        Ok(key_package)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USER_ID: u64 = 1;
+    const CHANNEL_ID: u64 = 2;
+
+    fn protocol_version() -> NonZeroU16 {
+        NonZeroU16::new(davey::DAVE_PROTOCOL_VERSION).unwrap()
+    }
+
+    #[test]
+    #[ntest::timeout(10_000)]
+    fn reinit_creates_missing_dave_session() {
+        let dave_session = RwLock::new(None);
+
+        let key_package =
+            reinit_or_create_dave_session(&dave_session, protocol_version(), USER_ID, CHANNEL_ID)
+                .unwrap();
+
+        assert!(!key_package.is_empty());
+        assert!(dave_session.read().unwrap().is_some());
+    }
+
+    #[test]
+    #[ntest::timeout(10_000)]
+    fn reinit_reuses_existing_dave_session() {
+        let session =
+            davey::DaveSession::new(protocol_version(), USER_ID, CHANNEL_ID, None).unwrap();
+        let dave_session = RwLock::new(Some(session));
+
+        let key_package =
+            reinit_or_create_dave_session(&dave_session, protocol_version(), USER_ID, CHANNEL_ID)
+                .unwrap();
+
+        assert!(!key_package.is_empty());
+        assert!(dave_session.read().unwrap().is_some());
     }
 }
