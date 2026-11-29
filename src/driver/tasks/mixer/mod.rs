@@ -1,4 +1,3 @@
-use symphonia::core::audio::AudioMut;
 pub mod mix_logic;
 mod pool;
 mod result;
@@ -508,7 +507,10 @@ impl Mixer {
         // symph_mix is an `AudioBuffer` (planar format), we need to convert this
         // later into an interleaved `AudioBuffer` for libopus.
         self.symph_mix.clear();
-        self.symph_mix.render_uninit(Some(MONO_FRAME_SIZE));
+        // Local patch: start every tick from silence. The buffer used to be zeroed only after
+        // an unmuted mixed frame, so while muted (or on passthrough/silent ticks) the tracks
+        // kept adding into stale samples and the first unmuted frame played their sum.
+        self.symph_mix.render_silence(Some(MONO_FRAME_SIZE));
         self.resample_scratch.clear();
 
         // Walk over all the audio files, combining into one audio frame according
@@ -591,12 +593,7 @@ impl Mixer {
         #[cfg(not(test))]
         let out = self.prep_packet(mix_len, packet);
 
-        // Zero out all planes of the mix buffer if any audio was written.
-        if matches!(mix_len, MixType::MixedPcm(a) if a > 0) {
-            for plane in self.symph_mix.iter_planes_mut() {
-                plane.fill(0.0);
-            }
-        }
+        // Local patch: no trailing zeroing here; the next tick renders silence before mixing.
 
         out
     }
@@ -930,5 +927,35 @@ mod dave_tests {
         assert!(len > 0);
         assert_eq!(stats.plaintext_frames, 1);
         assert_eq!(stats.withheld_frames, 0);
+    }
+}
+
+// Local patch: regression tests for the mix buffer state across ticks.
+#[cfg(test)]
+mod mix_buffer_tests {
+    use super::*;
+    use tokio::runtime::Runtime;
+
+    fn tick(mixer: &mut Mixer) {
+        let mut packet = [0u8; VOICE_PACKET_MAX];
+        mixer.mix_and_build_packet(&mut packet).unwrap();
+        mixer.audio_commands_events().unwrap();
+    }
+
+    #[test]
+    fn unmuting_does_not_replay_muted_audio() {
+        let rt = Runtime::new().unwrap();
+        let (mut reference, _ref_listeners) = Mixer::test_with_float(1, rt.handle().clone(), false);
+        let (mut muted, _muted_listeners) = Mixer::test_with_float(1, rt.handle().clone(), false);
+
+        tick(&mut reference);
+        tick(&mut reference);
+
+        muted.muted = true;
+        tick(&mut muted);
+        muted.muted = false;
+        tick(&mut muted);
+
+        assert_eq!(muted.sample_buffer, reference.sample_buffer);
     }
 }
