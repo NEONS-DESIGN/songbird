@@ -7,22 +7,43 @@ use flume::Receiver;
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Mutex as AsyncMutex, time::timeout};
 use tracing::{debug, error, info, instrument, trace};
+use uuid::Uuid;
 
 /// Local patch: how long a (re)started event task waits for the shared global handlers.
 /// A task is only restarted once the previous one has stopped, so this normally takes no
 /// time; the limit keeps a wedged previous task from stopping all events.
 const GLOBAL_EVENTS_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Local patch: `global` is shared with the `Interconnect`, so a task restarted after this
-/// one died keeps the global handlers. The lock is taken once for the task's lifetime (no
-/// per-message cost); a dead task releases it, including when it panicked.
-#[instrument(skip(evt_rx, global))]
-pub(crate) async fn runner(evt_rx: Receiver<EventMessage>, global: Arc<AsyncMutex<GlobalEvents>>) {
-    let mut guard = timeout(GLOBAL_EVENTS_LOCK_TIMEOUT, global.lock_owned())
+/// Local patch: the event task's handlers and track list, shared with the `Interconnect`
+/// so that a task restarted after the previous one died keeps the global handlers and the
+/// handlers of each track.
+#[derive(Debug, Default)]
+pub(crate) struct EventTaskState {
+    pub(crate) global: GlobalEvents,
+    events: Vec<EventStore>,
+    states: Vec<TrackState>,
+    handles: Vec<TrackHandle>,
+}
+
+/// Local patch: the task's state is shared with the `Interconnect`, so a task restarted
+/// after this one died keeps the global and per-track handlers. The lock is taken once for
+/// the task's lifetime (no per-message cost); a dead task releases it, including when it
+/// panicked.
+#[instrument(skip(evt_rx, shared))]
+pub(crate) async fn runner(
+    evt_rx: Receiver<EventMessage>,
+    shared: Arc<AsyncMutex<EventTaskState>>,
+) {
+    let mut guard = timeout(GLOBAL_EVENTS_LOCK_TIMEOUT, shared.lock_owned())
         .await
         .ok();
-    let mut local = GlobalEvents::default();
-    let global: &mut GlobalEvents = if let Some(guard) = guard.as_deref_mut() {
+    let mut local = EventTaskState::default();
+    let EventTaskState {
+        global,
+        events,
+        states,
+        handles,
+    } = if let Some(guard) = guard.as_deref_mut() {
         guard
     } else {
         error!("Global event handlers are held by a stuck event task; starting without them.");
@@ -30,10 +51,15 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>, global: Arc<AsyncMute
     };
     // Track indices from a previous task refer to its own track list, which is rebuilt.
     global.awaiting_tick.clear();
-
-    let mut events: Vec<EventStore> = vec![];
-    let mut states: Vec<TrackState> = vec![];
-    let mut handles: Vec<TrackHandle> = vec![];
+    // Local patch: the mixer rebuilds the track list by re-adding each of its tracks with an
+    // empty store. Keep the previous task's per-track handlers, to give them back as each
+    // track is re-added (upstream dropped them, so e.g. `TrackEvent::End` never fired again).
+    let mut inherited: Vec<(Uuid, EventStore)> = handles
+        .drain(..)
+        .map(|handle| handle.uuid())
+        .zip(events.drain(..))
+        .collect();
+    states.clear();
 
     while let Ok(msg) = evt_rx.recv_async().await {
         match msg {
@@ -66,7 +92,11 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>, global: Arc<AsyncMute
             EventMessage::RemoveGlobalEvents => {
                 global.remove_handlers();
             },
-            EventMessage::AddTrack(store, state, handle) => {
+            EventMessage::AddTrack(mut store, state, handle) => {
+                // Local patch: a track re-added after a restart gets its handlers back.
+                if let Some(at) = inherited.iter().position(|(id, _)| *id == handle.uuid()) {
+                    store = inherited.swap_remove(at).1;
+                }
                 events.push(store);
                 states.push(state);
                 handles.push(handle);
@@ -131,13 +161,14 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>, global: Arc<AsyncMute
             EventMessage::RemoveAllTracks => {
                 info!("Event state for all tracks removed.");
 
+                inherited.clear();
                 events.clear();
                 states.clear();
                 handles.clear();
             },
             EventMessage::Tick => {
                 // NOTE: this should fire saved up blocks of state change evts.
-                global.tick(&mut events, &mut states, &mut handles).await;
+                global.tick(events, states, handles).await;
 
                 let mut i = 0;
                 while i < states.len() {
@@ -159,13 +190,14 @@ pub(crate) async fn runner(evt_rx: Receiver<EventMessage>, global: Arc<AsyncMute
     trace!("Event thread exited.");
 }
 
-// Local patch: global handlers survive a restart of the event task.
+// Local patch: global and per-track handlers survive a restart of the event task.
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         events::{CoreContext, CoreEvent, Event, EventContext, EventData, EventHandler},
         model::{id::UserId, payload::ClientDisconnect},
+        tracks::PlayMode,
     };
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -189,7 +221,7 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(10_000)]
     async fn restarted_task_keeps_global_handlers() {
-        let global = Arc::<AsyncMutex<GlobalEvents>>::default();
+        let global = Arc::<AsyncMutex<EventTaskState>>::default();
         let calls = Arc::new(AtomicUsize::new(0));
 
         let (tx, rx) = flume::unbounded();
@@ -211,6 +243,55 @@ mod tests {
         tx.send(EventMessage::Poison).unwrap();
         second.await.unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    // Local patch: per-track handlers survive the event task dying. The mixer re-adds its
+    // tracks with empty stores after a restart, so they come from the previous task.
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn restarted_task_keeps_track_handlers() {
+        let shared = Arc::<AsyncMutex<EventTaskState>>::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (cmd_tx, _cmd_rx) = flume::unbounded();
+        let handle = TrackHandle::new(cmd_tx, Uuid::new_v4(), Arc::new(()));
+
+        let mut store = EventStore::new_local();
+        store.add_event(
+            EventData::new(Event::Track(TrackEvent::End), Counter(calls.clone())),
+            Duration::ZERO,
+        );
+
+        let (tx, rx) = flume::unbounded();
+        let first = tokio::spawn(runner(rx, shared.clone()));
+        tx.send(EventMessage::AddTrack(
+            store,
+            TrackState::default(),
+            handle.clone(),
+        ))
+        .unwrap();
+        // An index the task does not know panics it, as a desynchronised track list would.
+        tx.send(EventMessage::ChangeState(1, TrackStateChange::Volume(1.0)))
+            .unwrap();
+        assert!(first.await.is_err());
+
+        let (tx, rx) = flume::unbounded();
+        let second = tokio::spawn(runner(rx, shared));
+        tx.send(EventMessage::AddTrack(
+            EventStore::default(),
+            TrackState::default(),
+            handle,
+        ))
+        .unwrap();
+        tx.send(EventMessage::ChangeState(
+            0,
+            TrackStateChange::Mode(PlayMode::End),
+        ))
+        .unwrap();
+        tx.send(EventMessage::Tick).unwrap();
+        tx.send(EventMessage::Poison).unwrap();
+        second.await.unwrap();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     async fn wait_for_calls(calls: &AtomicUsize, expected: usize) {
@@ -241,6 +322,7 @@ mod tests {
             .global_events
             .lock()
             .await
+            .global
             .add_event(EventData::new(
                 Event::Core(CoreEvent::ClientDisconnect),
                 Counter(calls.clone()),

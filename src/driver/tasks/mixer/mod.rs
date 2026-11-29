@@ -12,7 +12,7 @@ pub use track::*;
 
 use super::{
     disposal::DisposalThread,
-    error::{Error, Result},
+    error::{Error, Recipient, Result},
     message::*,
     write_dave_session,
 };
@@ -48,6 +48,7 @@ use symphonia::core::{
 };
 use tokio::runtime::Handle;
 use tracing::{error, info, trace, warn};
+use uuid::Uuid;
 
 #[cfg(test)]
 use crate::driver::test_config::{OutputMessage, OutputMode};
@@ -85,6 +86,9 @@ pub struct Mixer {
     dave_buffer: Vec<u8>,
     /// Local patch: consecutive DAVE encryption failures, so only the first one is warned about.
     dave_encrypt_failures: u32,
+    /// Local patch: handlers of tracks added while the event task was dead, by track, for
+    /// `rebuild_tracks` to hand to the restarted task.
+    unsent_track_events: Vec<(Uuid, EventStore)>,
 
     #[cfg(test)]
     pub remaining_loops: Option<u64>,
@@ -192,6 +196,7 @@ impl Mixer {
 
             dave_buffer: Vec::with_capacity(VOICE_PACKET_MAX),
             dave_encrypt_failures: 0,
+            unsent_track_events: Vec::new(),
 
             #[cfg(test)]
             remaining_loops: None,
@@ -428,9 +433,16 @@ impl Mixer {
         let (track, evts, state, handle) = InternalTrack::decompose_track(track);
         self.tracks.push(track);
         self.track_handles.push(handle.clone());
-        self.interconnect
+        // Local patch: if the event task is dead, keep the track's handlers for the restarted
+        // task instead of dropping them with the message.
+        let sent = self
+            .interconnect
             .events
-            .send(EventMessage::AddTrack(evts, state, handle))?;
+            .send(EventMessage::AddTrack(evts, state, handle));
+        if let Err(SendError(EventMessage::AddTrack(evts, _, handle))) = sent {
+            self.unsent_track_events.push((handle.uuid(), evts));
+            return Err(Error::InterconnectFailure(Recipient::Event));
+        }
 
         Ok(())
     }
@@ -439,14 +451,29 @@ impl Mixer {
     #[inline]
     fn rebuild_tracks(&mut self) -> Result<()> {
         for (track, handle) in self.tracks.iter().zip(self.track_handles.iter()) {
-            let evts = EventStore::default();
+            // Local patch: hand over the handlers of a track added while the event task was
+            // dead. The handlers of tracks it already had are kept by the event task itself.
+            let evts = self
+                .unsent_track_events
+                .iter()
+                .position(|(id, _)| *id == handle.uuid())
+                .map(|at| self.unsent_track_events.swap_remove(at).1)
+                .unwrap_or_default();
             let state = track.state();
             let handle = handle.clone();
 
-            self.interconnect
+            let sent = self
+                .interconnect
                 .events
-                .send(EventMessage::AddTrack(evts, state, handle))?;
+                .send(EventMessage::AddTrack(evts, state, handle));
+            if let Err(SendError(EventMessage::AddTrack(evts, _, handle))) = sent {
+                self.unsent_track_events.push((handle.uuid(), evts));
+                return Err(Error::InterconnectFailure(Recipient::Event));
+            }
         }
+
+        // Local patch: what is left belongs to tracks which have since been removed.
+        self.unsent_track_events.clear();
 
         Ok(())
     }
@@ -1096,6 +1123,64 @@ mod mix_buffer_tests {
         tick(&mut muted);
 
         assert_eq!(muted.sample_buffer, reference.sample_buffer);
+    }
+}
+
+// Local patch: the handlers of a track added while the event task is dead are not lost.
+#[cfg(test)]
+mod rebuild_tests {
+    use super::*;
+    use crate::{
+        events::{Event, EventContext, EventData, EventHandler, TrackEvent},
+        tracks::Track,
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::runtime::Runtime;
+
+    struct Counter(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl EventHandler for Counter {
+        async fn act(&self, _ctx: &EventContext<'_>) -> Option<crate::events::Event> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    #[test]
+    fn track_added_while_event_task_is_dead_keeps_its_handlers() {
+        let rt = Runtime::new().unwrap();
+        let (mut mixer, listeners) = Mixer::mock(rt.handle().clone(), false);
+        drop(listeners.1);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let input: Input = vec![0u8; 16].into();
+        let mut track = Track::from(input);
+        track.events.add_event(
+            EventData::new(Event::Track(TrackEvent::End), Counter(calls.clone())),
+            Duration::ZERO,
+        );
+        let (_handle, ctx) = track.into_context();
+        assert!(mixer.add_track(ctx).is_err());
+
+        // What the core does after the failed send: a new event task, then this message.
+        let (events_tx, events_rx) = flume::unbounded();
+        let mut interconnect = mixer.interconnect.clone();
+        interconnect.events = events_tx;
+        let mut packet = [0u8; VOICE_PACKET_MAX];
+        mixer.handle_message(MixerMessage::ReplaceInterconnect(interconnect), &mut packet);
+
+        let Ok(EventMessage::AddTrack(mut store, _, _)) = events_rx.try_recv() else {
+            panic!("the track was not re-added");
+        };
+        rt.block_on(store.process_untimed(
+            Duration::ZERO,
+            TrackEvent::End.into(),
+            EventContext::Track(&[]),
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(mixer.unsent_track_events.is_empty());
     }
 }
 

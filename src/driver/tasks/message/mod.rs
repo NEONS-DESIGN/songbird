@@ -12,7 +12,8 @@ mod ws;
 pub use self::udp_rx::*;
 pub use self::{core::*, disposal::*, events::*, mixer::*, ws::*};
 
-use crate::{driver::dave_stats::DaveTxStats, events::GlobalEvents};
+use super::events::EventTaskState;
+use crate::driver::dave_stats::DaveTxStats;
 use flume::Sender;
 use std::sync::Arc;
 use tokio::{spawn, sync::Mutex as AsyncMutex};
@@ -24,9 +25,9 @@ pub struct Interconnect {
     pub events: Sender<EventMessage>,
     pub mixer: Sender<MixerMessage>,
     pub(crate) dave_tx_stats: Arc<DaveTxStats>,
-    // Local patch: the global event handlers live outside the event task, so that a
-    // restarted task (after the old one died) keeps the user's handlers.
-    pub(crate) global_events: Arc<AsyncMutex<GlobalEvents>>,
+    // Local patch: the global and per-track event handlers live outside the event task, so
+    // that a restarted task (after the old one died) keeps the user's handlers.
+    pub(crate) global_events: Arc<AsyncMutex<EventTaskState>>,
 }
 
 impl Interconnect {
