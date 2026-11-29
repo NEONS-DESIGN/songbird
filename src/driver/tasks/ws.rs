@@ -901,6 +901,9 @@ fn reinit_or_create_dave_session(
 // Local patch: tests that need a real MLS group.
 #[cfg(test)]
 mod dave_group_tests;
+// Local patch: tests that need a local WebSocket server.
+#[cfg(all(test, feature = "tungstenite"))]
+mod socket_tests;
 
 #[cfg(test)]
 mod tests {
