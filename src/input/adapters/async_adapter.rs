@@ -1,6 +1,6 @@
 use crate::input::AudioStreamError;
 use async_trait::async_trait;
-use flume::{Receiver, RecvError, Sender, TryRecvError};
+use flume::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
 use futures::{future::Either, stream::FuturesUnordered, FutureExt, StreamExt};
 use parking_lot::Mutex;
 use ringbuf::{storage::Heap, traits::*, *};
@@ -18,12 +18,17 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 use symphonia::core::io::MediaSource;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt},
     sync::Notify,
 };
+
+// Local patch: how long a read on the sync half waits for the async half to produce
+// bytes before failing with `TimedOut`.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct AsyncAdapterSink {
     bytes_in: HeapProd<u8>,
@@ -200,15 +205,31 @@ impl AsyncAdapterStream {
         stream
     }
 
-    fn handle_messages(&self, op: Operation) -> Option<AdapterResponse> {
+    fn handle_messages(&self, op: Operation) -> IoResult<Option<AdapterResponse>> {
         loop {
-            let msg = if op.will_block() {
+            let msg = if let Operation::Read {
+                block: true,
+                deadline: Some(deadline),
+            } = op
+            {
+                // Local patch: reads run on the mixer thread, so a stalled source must not
+                // block it (and every other call on it) forever.
+                match self.resp_rx.recv_deadline(deadline) {
+                    Ok(msg) => Some(msg),
+                    Err(RecvTimeoutError::Timeout) =>
+                        return Err(IoError::new(
+                            IoErrorKind::TimedOut,
+                            "Async half produced no bytes in time.",
+                        )),
+                    Err(RecvTimeoutError::Disconnected) => None,
+                }
+            } else if op.will_block() {
                 self.resp_rx.recv().ok()
             } else {
                 self.resp_rx.try_recv().ok()
             };
 
-            let Some(msg) = msg else { break None };
+            let Some(msg) = msg else { break Ok(None) };
 
             // state changes
             match &msg {
@@ -222,7 +243,7 @@ impl AsyncAdapterStream {
             }
 
             if op.expected_msg(&msg) {
-                break Some(msg);
+                break Ok(Some(msg));
             }
         }
     }
@@ -233,14 +254,21 @@ impl AsyncAdapterStream {
 
     fn check_dropped(&self) -> IoResult<()> {
         if self.is_dropped_and_clear() {
-            Err(IoError::new(
-                IoErrorKind::UnexpectedEof,
-                "Async half was dropped.",
-            ))
+            Err(dropped_error())
         } else {
             Ok(())
         }
     }
+}
+
+// Local patch: shared by `check_dropped` and the seek replies.
+fn dropped_error() -> IoError {
+    IoError::new(IoErrorKind::UnexpectedEof, "Async half was dropped.")
+}
+
+// Local patch: replaces the panics on a reply which does not match the request.
+fn out_of_step_error() -> IoError {
+    IoError::other("Async half sent a reply out of step with the request.")
 }
 
 impl Read for AsyncAdapterStream {
@@ -251,10 +279,16 @@ impl Read for AsyncAdapterStream {
             return Ok(0);
         }
 
+        // Local patch: one deadline bounds all blocking waits of this read.
+        let mut deadline = None;
+
         loop {
             let block = !(self.bytes_known_present.load(Ordering::Relaxed)
                 || self.finalised.load(Ordering::Relaxed));
-            drop(self.handle_messages(Operation::Read { block }));
+            if block {
+                deadline.get_or_insert_with(|| Instant::now() + READ_TIMEOUT);
+            }
+            drop(self.handle_messages(Operation::Read { block, deadline })?);
 
             let mut rb = self.bytes_out.lock();
             match rb.read(buf) {
@@ -310,10 +344,12 @@ impl Seek for AsyncAdapterStream {
         // wait for async to tell us that it has stopped writing,
         // then clear buf and allow async to write again.
         self.finalised.store(false, Ordering::Relaxed);
-        match self.handle_messages(Operation::Seek) {
+        // Local patch: answer a dropped or out-of-step async half with an error
+        // rather than a panic.
+        match self.handle_messages(Operation::Seek)? {
             Some(AdapterResponse::SeekClear) => {},
-            None => self.check_dropped().map(|()| unreachable!())?,
-            _ => unreachable!(),
+            None => return Err(dropped_error()),
+            _ => return Err(out_of_step_error()),
         }
 
         let mut rb = self.bytes_out.lock();
@@ -322,7 +358,7 @@ impl Seek for AsyncAdapterStream {
 
         _ = self.req_tx.send(AdapterRequest::SeekCleared);
 
-        match self.handle_messages(Operation::Seek) {
+        match self.handle_messages(Operation::Seek)? {
             Some(AdapterResponse::SeekResult(a)) => {
                 // Local patch: a stale ReadZero sent before the seek may have been
                 // handled while waiting above and set `finalised`. The async half
@@ -334,8 +370,8 @@ impl Seek for AsyncAdapterStream {
                 }
                 a
             },
-            None => self.check_dropped().map(|()| unreachable!()),
-            _ => unreachable!(),
+            None => Err(dropped_error()),
+            _ => Err(out_of_step_error()),
         }
     }
 }
@@ -350,10 +386,10 @@ impl MediaSource for AsyncAdapterStream {
 
         _ = self.req_tx.send(AdapterRequest::ByteLen);
 
-        match self.handle_messages(Operation::Len) {
+        // Local patch: a dropped or out-of-step async half gives no length, not a panic.
+        match self.handle_messages(Operation::Len).ok()? {
             Some(AdapterResponse::ByteLen(a)) => a,
-            None => self.check_dropped().ok().map(|()| unreachable!()),
-            _ => unreachable!(),
+            _ => None,
         }
     }
 }
@@ -375,7 +411,11 @@ enum AdapterResponse {
 
 #[derive(Copy, Clone)]
 enum Operation {
-    Read { block: bool },
+    // Local patch: `deadline` bounds a blocking read.
+    Read {
+        block: bool,
+        deadline: Option<Instant>,
+    },
     Seek,
     Len,
 }
@@ -383,7 +423,7 @@ enum Operation {
 impl Operation {
     fn will_block(self) -> bool {
         match self {
-            Self::Read { block } => block,
+            Self::Read { block, .. } => block,
             _ => true,
         }
     }
@@ -500,6 +540,55 @@ mod tests {
             let mut rest = vec![];
             stream.read_to_end(&mut rest).unwrap();
             assert_eq!(rest, data[target..]);
+        })
+        .await
+        .unwrap();
+    }
+
+    struct StalledSource;
+
+    impl AsyncRead for StalledSource {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<IoResult<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl AsyncSeek for StalledSource {
+        fn start_seek(self: std::pin::Pin<&mut Self>, _position: SeekFrom) -> IoResult<()> {
+            Err(IoErrorKind::Unsupported.into())
+        }
+
+        fn poll_complete(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<IoResult<u64>> {
+            std::task::Poll::Ready(Err(IoErrorKind::Unsupported.into()))
+        }
+    }
+
+    #[async_trait]
+    impl AsyncMediaSource for StalledSource {
+        fn is_seekable(&self) -> bool {
+            false
+        }
+
+        async fn byte_len(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ntest::timeout(20_000)]
+    async fn stalled_read_times_out() {
+        let mut stream = AsyncAdapterStream::new(Box::new(StalledSource), SMALL_RING);
+        tokio::task::spawn_blocking(move || {
+            let mut buf = [0u8; READ_LEN];
+            let err = stream.read(&mut buf).unwrap_err();
+            assert_eq!(err.kind(), IoErrorKind::TimedOut);
         })
         .await
         .unwrap();
