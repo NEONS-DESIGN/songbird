@@ -85,6 +85,14 @@ pub struct Mixer {
     raw_msg: Option<OutputMessage>,
 }
 
+// Local patch: a culled mixer is dropped on the live worker thread. Its remaining tracks go to
+// the disposal thread so that their (possibly blocking) drops cannot stall the other mixers.
+impl Drop for Mixer {
+    fn drop(&mut self) {
+        self.dispose_all_tracks();
+    }
+}
+
 fn new_encoder(bitrate: Bitrate, mix_mode: MixMode) -> Result<OpusEncoder> {
     let mut encoder = OpusEncoder::new(SAMPLE_RATE, mix_mode.to_opus(), CodingMode::Audio)?;
     encoder.set_bitrate(bitrate)?;
@@ -213,8 +221,10 @@ impl Mixer {
         let error = match msg {
             MixerMessage::AddTrack(t) => self.add_track(*t),
             MixerMessage::SetTrack(t) => {
-                self.tracks.clear();
-                self.track_handles.clear();
+                // Local patch: hand replaced tracks to the disposal thread, as is done when a
+                // track ends. Dropping an input may block (e.g. a child process being killed
+                // and waited on), which must not happen on the mixing thread.
+                self.dispose_all_tracks();
 
                 let mut out = self.fire_event(EventMessage::RemoveAllTracks);
 
@@ -358,6 +368,18 @@ impl Mixer {
             .expect("FATAL: Insufficient bytes given to keepalive packet.");
         ka.set_ssrc(ssrc);
         self.keepalive_deadline = self.deadline + UDP_KEEPALIVE_GAP;
+    }
+
+    /// Local patch: move every track and handle to the disposal thread.
+    fn dispose_all_tracks(&mut self) {
+        for track in self.tracks.drain(..) {
+            self.disposer
+                .dispose(DisposalMessage::Track(Box::new(track)));
+        }
+
+        for handle in self.track_handles.drain(..) {
+            self.disposer.dispose(DisposalMessage::Handle(handle));
+        }
     }
 
     #[inline]
