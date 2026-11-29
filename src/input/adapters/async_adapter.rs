@@ -118,7 +118,9 @@ impl AsyncAdapterSink {
                 }
             }
 
-            let msg = if blocked || hit_end {
+            // Local patch: also wait while a seek is in progress. Until the reader sends
+            // `SeekCleared`, nothing else can be done, and `try_recv` spun without yielding.
+            let msg = if blocked || hit_end || pause_buf_moves {
                 // Local patch: wait on both without allocating a FuturesUnordered on every
                 // wait. Requests come first; an unconsumed wake-up stays stored in `Notify`.
                 tokio::select! {
