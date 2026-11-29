@@ -1,12 +1,14 @@
 use crate::{
-    constants::OPUS_PASSTHROUGH_STRIKE_LIMIT,
+    constants::{OPUS_PASSTHROUGH_STRIKE_LIMIT, RESAMPLE_OUTPUT_FRAME_SIZE, SAMPLE_RATE_RAW},
     driver::tasks::message::*,
     input::{Compose, Input, LiveInput, Metadata, Parsed},
     tracks::{ReadyState, SeekRequest},
 };
 use flume::Receiver;
-use rubato::Fft;
+use rubato::{Fft, FixedSync, Resampler};
 use std::time::Instant;
+use symphonia::core::errors::Error as SymphoniaError;
+use tracing::warn;
 
 pub enum InputState {
     NotReady(Input),
@@ -56,9 +58,54 @@ pub struct PreparingInfo {
     pub callback: Receiver<MixerInputResultMessage>,
 }
 
+/// Local patch: a track's resampler, with the input format it was built for.
+///
+/// Kept across seeks (building one plans FFTs and allocates on the mixing thread), and
+/// rebuilt if the input's rate or channel count changes.
+pub struct ResampleState {
+    pub chans: usize,
+    pub in_rate: u32,
+    pub resampler: Fft<f32>,
+    pub out_buf: Vec<Vec<f32>>,
+}
+
+impl ResampleState {
+    /// Build a resampler from `in_rate` to the mixing rate, reporting failure as an error.
+    pub fn new(in_rate: u32, chans: usize) -> Result<Self, SymphoniaError> {
+        const CREATE_FAILED: SymphoniaError =
+            SymphoniaError::Unsupported("could not create a resampler for this input");
+
+        if chans == 0 {
+            return Err(CREATE_FAILED);
+        }
+
+        let resampler = Fft::new(
+            in_rate as usize,
+            SAMPLE_RATE_RAW,
+            RESAMPLE_OUTPUT_FRAME_SIZE,
+            chans,
+            FixedSync::Output,
+        )
+        .map_err(|e| {
+            warn!(error = %e, in_rate, chans, "Failed to create resampler");
+            CREATE_FAILED
+        })?;
+
+        let out_buf = vec![vec![0.0; resampler.output_frames_max()]; chans];
+
+        Ok(Self {
+            chans,
+            in_rate,
+            resampler,
+            out_buf,
+        })
+    }
+}
+
 pub struct DecodeState {
     pub inner_pos: usize,
-    pub resampler: Option<(usize, Fft<f32>, Vec<Vec<f32>>)>,
+    // Local patch: `ResampleState` instead of a bare tuple, so the input format is known.
+    pub resampler: Option<ResampleState>,
     pub passthrough: Passthrough,
     pub passthrough_violations: u8,
 }
@@ -66,7 +113,11 @@ pub struct DecodeState {
 impl DecodeState {
     pub fn reset(&mut self) {
         self.inner_pos = 0;
-        self.resampler = None;
+        // Local patch: clear the resampler's history instead of dropping it, so a seek does
+        // not rerun FFT planning on the mixing thread.
+        if let Some(rs) = self.resampler.as_mut() {
+            rs.resampler.reset();
+        }
     }
 
     pub fn record_and_check_passthrough_strike_final(&mut self, fatal: bool) -> bool {

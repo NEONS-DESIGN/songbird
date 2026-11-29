@@ -30,6 +30,11 @@ pub const DEFAULT_BITRATE: Bitrate = Bitrate::Bits(128_000);
 /// Number of output samples at 48kHZ to produced when resampling subframes.
 pub(crate) const RESAMPLE_OUTPUT_FRAME_SIZE: usize = MONO_FRAME_SIZE / 2;
 
+/// Local patch: most channels of an input that are resampled (the mixer's stereo scratch
+/// buffer holds no more). Further channels of such an input are not mixed.
+#[cfg(feature = "driver")]
+pub(crate) const MAX_RESAMPLE_CHANNELS: usize = 2;
+
 /// The maximum number of bad frames to allow in an Opus source before blocking passthrough.
 pub(crate) const OPUS_PASSTHROUGH_STRIKE_LIMIT: u8 = 3;
 

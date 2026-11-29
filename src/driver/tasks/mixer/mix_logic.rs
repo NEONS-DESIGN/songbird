@@ -1,11 +1,9 @@
-use rubato::{
-    audioadapter_buffers::direct::{SequentialSliceOfSlices, SequentialSliceOfVecs},
-    Fft,
-    FixedSync,
-};
+// Local patch: the resampler is now built in `ResampleState::new`.
+use rubato::audioadapter_buffers::direct::{SequentialSliceOfSlices, SequentialSliceOfVecs};
 use symphonia::core::{
     audio::{conv::IntoSample, sample::Sample, Audio, AudioMut, GenericAudioBufferRef},
     codecs::audio::well_known::CODEC_ID_OPUS,
+    errors::Error as SymphoniaError,
 };
 
 use super::*;
@@ -117,12 +115,11 @@ pub fn mix_symph_indiv(
 
         // Cleanup: failed to get the next packet, but still have to convert and mix scratch.
         if source_packet.is_none() {
-            if resample_in_progress {
+            // Local patch: `resample_in_progress` implies a resampler; no unwrap.
+            if let (true, Some(rs)) = (resample_in_progress, local_state.resampler.as_mut()) {
                 // fill up remainder of buf with zeroes, resample, mix
-                let (chan_c, resampler, ref mut rs_out_buf) =
-                    local_state.resampler.as_mut().unwrap();
                 let in_len = resample_scratch.frames();
-                let to_render = resampler.input_frames_next().saturating_sub(in_len);
+                let to_render = rs.resampler.input_frames_next().saturating_sub(in_len);
 
                 if to_render != 0 {
                     resample_scratch.render_uninit(Some(to_render));
@@ -134,27 +131,17 @@ pub fn mix_symph_indiv(
                 }
 
                 // Luckily, we make use of the WHOLE input buffer here.
-                let buffer = &resample_scratch
-                    .iter_planes()
-                    .take(*chan_c)
-                    .collect::<Vec<_>>();
-
-                let input_len = buffer.first().map_or(0, |s| s.len());
-                let input = SequentialSliceOfSlices::new(buffer, *chan_c, input_len).unwrap();
-
-                let output_len = rs_out_buf.first().map_or(0, Vec::len);
-                let mut output =
-                    SequentialSliceOfVecs::new_mut(rs_out_buf, *chan_c, output_len).unwrap();
-
-                resampler
-                    .process_into_buffer(&input, &mut output, None)
-                    .unwrap();
+                if let Err(e) = resample_chunk(rs, resample_scratch, 0, resample_scratch.frames()) {
+                    track_status = MixStatus::Errored(e);
+                    break;
+                }
 
                 // Calculate true end position using sample rate math
-                let ratio = (rs_out_buf[0].len() as f32) / (resample_scratch.frames() as f32);
+                let out_len = rs.out_buf.first().map_or(0, Vec::len);
+                let ratio = (out_len as f32) / (resample_scratch.frames() as f32);
                 let out_samples = (ratio * (in_len as f32)).round() as usize;
 
-                mix_resampled(rs_out_buf, symph_mix, samples_written, volume);
+                mix_resampled(&rs.out_buf, symph_mix, samples_written, volume);
 
                 samples_written += out_samples;
             }
@@ -186,66 +173,64 @@ pub fn mix_symph_indiv(
             local_state.inner_pos += samples_marched;
             local_state.inner_pos %= pkt_frames;
         } else {
-            // NOTE: this should NEVER change in one stream.
-            let chan_c = source_packet.spec().channels().count();
-            let (_, resampler, ref mut rs_out_buf) =
-                local_state.resampler.get_or_insert_with(|| {
-                    // TODO: integ. error handling here.
-                    let resampler = Fft::new(
-                        in_rate as usize,
-                        SAMPLE_RATE_RAW,
-                        RESAMPLE_OUTPUT_FRAME_SIZE,
-                        chan_c,
-                        FixedSync::Output,
-                    )
-                    .expect("Failed to create resampler.");
+            // Local patch: only the first `MAX_RESAMPLE_CHANNELS` channels are resampled (the
+            // scratch buffer is stereo); more used to panic in the adapter constructors.
+            let chan_c = source_packet
+                .spec()
+                .channels()
+                .count()
+                .min(MAX_RESAMPLE_CHANNELS);
 
-                    let max_len = resampler.output_frames_max();
-                    let out_buf = vec![vec![0.0; max_len]; chan_c];
-
-                    (chan_c, resampler, out_buf)
-                });
+            // Local patch: (re)build the resampler if missing or built for another input format
+            // (a kept resampler outlives seeks), and fail the track instead of panicking.
+            if local_state
+                .resampler
+                .as_ref()
+                .is_none_or(|rs| rs.in_rate != in_rate || rs.chans != chan_c)
+            {
+                match ResampleState::new(in_rate, chan_c) {
+                    Ok(rs) => {
+                        // Inputs above 96 kHz need more than one mix frame of input per chunk,
+                        // which overflowed the scratch buffer. This only allocates once.
+                        resample_scratch.grow_capacity(rs.resampler.input_frames_max());
+                        // Partial input gathered for another format cannot be used.
+                        resample_scratch.clear();
+                        resample_in_progress = false;
+                        local_state.resampler = Some(rs);
+                    },
+                    Err(e) => {
+                        track_status = MixStatus::Errored(e);
+                        break;
+                    },
+                }
+            }
+            let Some(rs) = local_state.resampler.as_mut() else {
+                break;
+            };
 
             let inner_pos = local_state.inner_pos;
 
-            let needed_in_frames = resampler.input_frames_next();
+            let needed_in_frames = rs.resampler.input_frames_next();
             let available_frames = pkt_frames - inner_pos;
 
             let force_copy = resample_in_progress || needed_in_frames > available_frames;
-            if (!force_copy) && matches!(source_packet, GenericAudioBufferRef::F32(_)) {
+            if let (false, GenericAudioBufferRef::F32(s_pkt)) = (force_copy, &source_packet) {
                 // This is the only case where we can pull off a straight resample...
-                // I would really like if this could be a slice of slices,
-                // but the technology just isn't there yet. And I don't feel like
-                // writing unsafe transformations to do so.
+                // Local patch: through `resample_chunk`, without collecting plane slices into a
+                // new Vec on every call.
+                local_state.inner_pos += needed_in_frames;
+                local_state.inner_pos %= pkt_frames;
 
-                // NOTE: if let needed as if-let && {bool} is nightly only.
-                if let GenericAudioBufferRef::F32(s_pkt) = source_packet {
-                    let refs: Vec<&[f32]> = s_pkt
-                        .iter_planes()
-                        .map(|s| &s[inner_pos..][..needed_in_frames])
-                        .collect();
-
-                    local_state.inner_pos += needed_in_frames;
-                    local_state.inner_pos %= pkt_frames;
-
-                    let input =
-                        SequentialSliceOfSlices::new(&refs, chan_c, needed_in_frames).unwrap();
-
-                    let output_len = rs_out_buf.first().map_or(0, Vec::len);
-                    let mut output =
-                        SequentialSliceOfVecs::new_mut(rs_out_buf, chan_c, output_len).unwrap();
-
-                    resampler
-                        .process_into_buffer(&input, &mut output, None)
-                        .unwrap();
-                } else {
-                    unreachable!()
+                if let Err(e) = resample_chunk(rs, s_pkt, inner_pos, needed_in_frames) {
+                    track_status = MixStatus::Errored(e);
+                    break;
                 }
             } else {
                 // We either lack enough samples, or have the wrong data format, forcing
                 // a conversion/copy into the buffer.
                 let old_scratch_len = resample_scratch.frames();
-                let missing_frames = needed_in_frames - old_scratch_len;
+                // Local patch: saturating, so a short chunk can never underflow here.
+                let missing_frames = needed_in_frames.saturating_sub(old_scratch_len);
                 let frames_to_take = available_frames.min(missing_frames);
 
                 resample_scratch.render_uninit(Some(frames_to_take));
@@ -260,23 +245,12 @@ pub fn mix_symph_indiv(
                 local_state.inner_pos += frames_to_take;
                 local_state.inner_pos %= pkt_frames;
 
-                if resample_scratch.frames() == needed_in_frames {
-                    let buffer = resample_scratch
-                        .iter_planes()
-                        .take(chan_c)
-                        .collect::<Vec<_>>();
-
-                    let input =
-                        SequentialSliceOfSlices::new(&buffer, chan_c, resample_scratch.frames())
-                            .unwrap();
-
-                    let output_len = rs_out_buf.first().map_or(0, std::vec::Vec::len);
-                    let mut output =
-                        SequentialSliceOfVecs::new_mut(rs_out_buf, chan_c, output_len).unwrap();
-
-                    resampler
-                        .process_into_buffer(&input, &mut output, None)
-                        .unwrap();
+                if resample_scratch.frames() >= needed_in_frames {
+                    // Local patch: shared helper, no per-call Vec and no unwraps.
+                    if let Err(e) = resample_chunk(rs, resample_scratch, 0, needed_in_frames) {
+                        track_status = MixStatus::Errored(e);
+                        break;
+                    }
 
                     resample_scratch.clear();
                     resample_in_progress = false;
@@ -287,13 +261,51 @@ pub fn mix_symph_indiv(
                 }
             }
 
-            let samples_marched = mix_resampled(rs_out_buf, symph_mix, samples_written, volume);
+            let samples_marched = mix_resampled(&rs.out_buf, symph_mix, samples_written, volume);
 
             samples_written += samples_marched;
         }
     }
 
     (MixType::MixedPcm(samples_written), track_status)
+}
+
+/// Local patch: resample `frames` frames of `source`, from `start`, into `rs.out_buf`.
+///
+/// Plane slices go through a fixed-size array (no allocation), and every failure is returned
+/// so the caller can end the track instead of panicking on the mixing thread.
+#[inline]
+fn resample_chunk(
+    rs: &mut ResampleState,
+    source: &AudioBuffer<f32>,
+    start: usize,
+    frames: usize,
+) -> StdResult<(), SymphoniaError> {
+    const RESAMPLE_FAILED: SymphoniaError = SymphoniaError::DecodeError("resampling failed");
+
+    let mut planes: [&[f32]; MAX_RESAMPLE_CHANNELS] = [&[]; MAX_RESAMPLE_CHANNELS];
+    let chans = rs.chans.min(MAX_RESAMPLE_CHANNELS);
+    for (slot, plane) in planes.iter_mut().zip(source.iter_planes()).take(chans) {
+        *slot = plane.get(start..start + frames).ok_or(RESAMPLE_FAILED)?;
+    }
+
+    let report = |e: &dyn std::fmt::Display| {
+        warn!(error = %e, "Resampling failed");
+        RESAMPLE_FAILED
+    };
+
+    let input =
+        SequentialSliceOfSlices::new(&planes[..chans], chans, frames).map_err(|e| report(&e))?;
+
+    let output_len = rs.out_buf.first().map_or(0, Vec::len);
+    let mut output = SequentialSliceOfVecs::new_mut(&mut rs.out_buf, chans, output_len)
+        .map_err(|e| report(&e))?;
+
+    rs.resampler
+        .process_into_buffer(&input, &mut output, None)
+        .map_err(|e| report(&e))?;
+
+    Ok(())
 }
 
 #[inline]
@@ -467,4 +479,110 @@ where
     }
 
     len
+}
+
+// Local patch: resampling of inputs that used to panic the mixing thread.
+#[cfg(test)]
+mod resample_tests {
+    use super::*;
+    use crate::input::{
+        codecs::{get_codec_registry, get_probe},
+        Input,
+        LiveInput,
+    };
+    use symphonia::core::audio::layouts::CHANNEL_LAYOUT_STEREO;
+
+    const FRAMES_TO_MIX: usize = 5;
+
+    /// Builds a 16-bit WAVE_FORMAT_EXTENSIBLE file holding a quiet ramp.
+    fn wav_bytes(rate: u32, chans: u16, frames: usize) -> Vec<u8> {
+        const PCM_SUBFORMAT: [u8; 16] = [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        let block_align = chans * 2;
+        let data_len = (frames * usize::from(block_align)) as u32;
+        let channel_mask = (1u32 << chans) - 1;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(4 + 8 + 40 + 8 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&chans.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * u32::from(block_align)).to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(&22u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(&channel_mask.to_le_bytes());
+        out.extend_from_slice(&PCM_SUBFORMAT);
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames * usize::from(chans) {
+            out.extend_from_slice(&((i % 256) as i16).to_le_bytes());
+        }
+        out
+    }
+
+    fn parsed(bytes: Vec<u8>) -> Parsed {
+        let input: Input = bytes.into();
+        match input {
+            Input::Live(live, _) => match live.promote(get_codec_registry(), get_probe()) {
+                Ok(LiveInput::Parsed(p)) => p,
+                _ => panic!("test input failed to parse"),
+            },
+            Input::Lazy(_) => panic!("test input is not live"),
+        }
+    }
+
+    fn stereo_buffer() -> AudioBuffer<f32> {
+        AudioBuffer::<f32>::new(
+            AudioSpec::new(SAMPLE_RATE_RAW as u32, CHANNEL_LAYOUT_STEREO),
+            MONO_FRAME_SIZE,
+        )
+    }
+
+    fn assert_mixes_full_frames(rate: u32, chans: u16) {
+        let mut input = parsed(wav_bytes(rate, chans, rate as usize));
+        let mut state = DecodeState::default();
+        let mut mix = stereo_buffer();
+        let mut scratch = stereo_buffer();
+
+        for _ in 0..FRAMES_TO_MIX {
+            mix.clear();
+            mix.render_silence(Some(MONO_FRAME_SIZE));
+            let (mix_type, status) =
+                mix_symph_indiv(&mut mix, &mut scratch, &mut input, &mut state, 1.0, None);
+
+            assert!(matches!(status, MixStatus::Live));
+            assert_eq!(mix_type, MixType::MixedPcm(MONO_FRAME_SIZE));
+        }
+    }
+
+    #[test]
+    fn resamples_more_than_two_channels() {
+        assert_mixes_full_frames(44_100, 6);
+    }
+
+    #[test]
+    fn resamples_above_96khz() {
+        assert_mixes_full_frames(192_000, 2);
+    }
+
+    #[test]
+    fn reset_keeps_resampler() {
+        let mut state = DecodeState {
+            resampler: Some(ResampleState::new(44_100, 2).unwrap()),
+            ..Default::default()
+        };
+        state.inner_pos = 1;
+
+        state.reset();
+
+        assert_eq!(state.inner_pos, 0);
+        assert!(state.resampler.is_some());
+    }
 }
