@@ -11,7 +11,7 @@ use crate::{
         Event as GatewayEvent,
         SpeakingState,
     },
-    ws::WsStream,
+    ws::{Error as WsError, WsStream},
     ConnectionInfo,
 };
 use flume::Receiver;
@@ -374,6 +374,34 @@ async fn stream_end_reconnects_without_spinning() {
     sleep(QUIET).await;
     assert!(task.core_rx.is_empty());
     assert!(!task.handle.is_finished());
+}
+
+#[tokio::test]
+#[ntest::timeout(10_000)]
+async fn ended_stream_stays_a_closure() {
+    let (mut client, mut server) = socket_pair().await;
+
+    server.close(None).await.unwrap();
+    // Completes the closing handshake, then drops the connection.
+    let server = tokio::spawn(async move { while server.next().await.is_some() {} });
+
+    assert!(matches!(
+        client.recv_event_no_timeout().await,
+        Err(WsError::WsClosed(None))
+    ));
+
+    // Reading again sends our closing reply, after which the stream has ended. It
+    // must not look like an empty message, or a caller looping on `Ok(None)` would
+    // spin.
+    assert!(matches!(
+        client.recv_event_no_timeout().await,
+        Err(WsError::WsClosed(None))
+    ));
+    timeout(WAIT, server).await.unwrap().unwrap();
+    assert!(matches!(
+        client.recv_event().await,
+        Err(WsError::WsClosed(None))
+    ));
 }
 
 #[tokio::test]
