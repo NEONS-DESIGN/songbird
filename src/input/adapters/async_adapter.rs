@@ -55,6 +55,8 @@ impl AsyncAdapterSink {
         let mut seen_bytes = 0;
         // Local patch: consecutive failed reads which were followed by a resume.
         let mut resume_attempts = 0;
+        // Local patch: a request which arrived while a read was waiting.
+        let mut pending_msg = None;
 
         loop {
             // if read_region is empty, refill from src.
@@ -64,8 +66,25 @@ impl AsyncAdapterSink {
 
             if !pause_buf_moves {
                 if !hit_end && read_region.is_empty() {
-                    match self.stream.read(&mut inner_buf).await {
-                        Ok(n) => {
+                    // Local patch: also wait on requests, so that a dropped reader ends this
+                    // task even while the source stalls. Upstream waited for the read alone,
+                    // which kept a skipped track's task and source alive until the read
+                    // returned (forever, for a stalled source). A request cancels the read,
+                    // which reads no bytes when cancelled, and is handled first.
+                    let read = tokio::select! {
+                        biased;
+                        req = self.req_rx.recv_async() => match req {
+                            Ok(a) => {
+                                pending_msg = Some(a);
+                                None
+                            },
+                            Err(_) => break,
+                        },
+                        res = self.stream.read(&mut inner_buf) => Some(res),
+                    };
+                    match read {
+                        None => {},
+                        Some(Ok(n)) => {
                             read_region = 0..n;
                             if n == 0 {
                                 drop(self.resp_tx.send_async(AdapterResponse::ReadZero).await);
@@ -74,7 +93,7 @@ impl AsyncAdapterSink {
                             seen_bytes += n as u64;
                             resume_attempts = 0;
                         },
-                        Err(read_err) => {
+                        Some(Err(read_err)) => {
                             // Local patch: a source which keeps failing after a resume was
                             // retried forever, and the errors were dropped. Bound the
                             // consecutive attempts, back off between them, and log why
@@ -120,7 +139,9 @@ impl AsyncAdapterSink {
 
             // Local patch: also wait while a seek is in progress. Until the reader sends
             // `SeekCleared`, nothing else can be done, and `try_recv` spun without yielding.
-            let msg = if blocked || hit_end || pause_buf_moves {
+            let msg = if let Some(a) = pending_msg.take() {
+                a
+            } else if blocked || hit_end || pause_buf_moves {
                 // Local patch: wait on both without allocating a FuturesUnordered on every
                 // wait. Requests come first; an unconsumed wake-up stays stored in `Notify`.
                 tokio::select! {
@@ -654,6 +675,64 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A source whose reads never complete, which records when it is dropped.
+    struct StalledProbe(Arc<AtomicBool>);
+
+    impl Drop for StalledProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    impl AsyncRead for StalledProbe {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<IoResult<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl AsyncSeek for StalledProbe {
+        fn start_seek(self: std::pin::Pin<&mut Self>, _position: SeekFrom) -> IoResult<()> {
+            Err(IoErrorKind::Unsupported.into())
+        }
+
+        fn poll_complete(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<IoResult<u64>> {
+            std::task::Poll::Ready(Err(IoErrorKind::Unsupported.into()))
+        }
+    }
+
+    #[async_trait]
+    impl AsyncMediaSource for StalledProbe {
+        fn is_seekable(&self) -> bool {
+            false
+        }
+
+        async fn byte_len(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    // Local patch: dropping the reader ends the async half even while its read stalls.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ntest::timeout(10_000)]
+    async fn dropped_reader_ends_stalled_async_half() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream = AsyncAdapterStream::new(Box::new(StalledProbe(dropped.clone())), SMALL_RING);
+        // Let the async half start its read before the reader goes away.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(stream);
+
+        while !dropped.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     struct FailingSource(Arc<std::sync::atomic::AtomicU32>);
