@@ -197,7 +197,10 @@ async fn next_core(task: &Task) -> CoreMessage {
 
 /// Waits for the reconnect the WS task asks for once its socket dies.
 async fn expect_reconnect(task: &Task) {
-    assert!(matches!(next_core(task).await, CoreMessage::Reconnect));
+    assert!(matches!(
+        next_core(task).await,
+        CoreMessage::Reconnect(ATTEMPT_IDX)
+    ));
 }
 
 /// Hands the WS task a new socket, as a resume does, and returns its server end.

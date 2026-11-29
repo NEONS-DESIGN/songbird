@@ -186,7 +186,16 @@ async fn runner(
             CoreMessage::Mute(m) => {
                 drop(interconnect.mixer.send(MixerMessage::SetMute(m)));
             },
-            CoreMessage::Reconnect => {
+            // Local patch: only resume for the current connection's WS task. A request
+            // from an older one would otherwise resume (and replace the socket of) the
+            // current connection.
+            CoreMessage::Reconnect(ws_idx) if ws_idx != attempt_idx => {
+                debug!(
+                    "Ignoring reconnect from WS idx {} (vs. {})",
+                    ws_idx, attempt_idx
+                );
+            },
+            CoreMessage::Reconnect(_) => {
                 if let Some(mut conn) = connection.take() {
                     // try once: if interconnect, try again.
                     // if still issue, full connect.

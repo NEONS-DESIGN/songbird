@@ -20,7 +20,9 @@ pub enum CoreMessage {
     RemoveGlobalEvents,
     SetConfig(Config),
     Mute(bool),
-    Reconnect,
+    // Local patch: carries the attempt index of the WS task asking to resume, so
+    // that a request from an older connection's task is ignored.
+    Reconnect(usize),
     FullReconnect,
     RebuildInterconnect,
     Poison,

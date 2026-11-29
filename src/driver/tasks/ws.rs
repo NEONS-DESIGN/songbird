@@ -270,7 +270,11 @@ impl AuxNetwork {
                 self.dont_send = true;
 
                 if should_reconnect {
-                    drop(interconnect.core.send(CoreMessage::Reconnect));
+                    drop(
+                        interconnect
+                            .core
+                            .send(CoreMessage::Reconnect(self.attempt_idx)),
+                    );
                 } else {
                     drop(interconnect.core.send(CoreMessage::SignalWsClosure(
                         self.attempt_idx,
