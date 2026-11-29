@@ -155,6 +155,10 @@ pub struct AsyncAdapterStream {
     req_tx: Sender<AdapterRequest>,
     resp_rx: Receiver<AdapterResponse>,
     notify_tx: Arc<Notify>,
+    // Local patch: position of the reader. The async half reads ahead of the reader by
+    // the ring buffer contents (and its own buffer), so relative seeks must be resolved
+    // here rather than in the async source.
+    pos: u64,
 }
 
 impl AsyncAdapterStream {
@@ -185,6 +189,8 @@ impl AsyncAdapterStream {
             req_tx,
             resp_rx,
             notify_tx,
+            // Local patch: the reader starts at the beginning of the source.
+            pos: 0,
         };
 
         tokio::spawn(async move {
@@ -248,6 +254,8 @@ impl Read for AsyncAdapterStream {
             match rb.read(buf) {
                 Ok(n) => {
                     self.notify_tx.notify_one();
+                    // Local patch: track the reader position for relative seeks.
+                    self.pos += n as u64;
                     return Ok(n);
                 },
                 Err(e) if e.kind() == IoErrorKind::WouldBlock => {
@@ -279,6 +287,20 @@ impl Seek for AsyncAdapterStream {
 
         self.check_dropped()?;
 
+        // Local patch: the async source is ahead of the reader, so a relative seek
+        // forwarded unchanged would land at the wrong position. Resolve it against the
+        // reader position instead.
+        let pos = match pos {
+            SeekFrom::Current(delta) =>
+                SeekFrom::Start(self.pos.checked_add_signed(delta).ok_or_else(|| {
+                    IoError::new(
+                        IoErrorKind::InvalidInput,
+                        "Seek to a negative or overflowing position.",
+                    )
+                })?),
+            other => other,
+        };
+
         _ = self.req_tx.send(AdapterRequest::Seek(pos));
 
         // wait for async to tell us that it has stopped writing,
@@ -302,6 +324,10 @@ impl Seek for AsyncAdapterStream {
                 // handled while waiting above and set `finalised`. The async half
                 // reads again from the new position, so the end is not reached yet.
                 self.finalised.store(false, Ordering::Relaxed);
+                // Local patch: the reader continues from where the seek landed.
+                if let Ok(new_pos) = a {
+                    self.pos = new_pos;
+                }
                 a
             },
             None => self.check_dropped().map(|()| unreachable!()),
@@ -470,6 +496,36 @@ mod tests {
             let mut rest = vec![];
             stream.read_to_end(&mut rest).unwrap();
             assert_eq!(rest, data[target..]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ntest::timeout(10_000)]
+    async fn relative_seek_is_from_reader_position() {
+        let (mut stream, data) = make_stream(LONG_LEN);
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(read_n(&mut stream, READ_LEN), data[..READ_LEN]);
+
+            let delta = 50;
+            let expected = READ_LEN + delta;
+            assert_eq!(
+                stream.seek(SeekFrom::Current(delta as i64)).unwrap(),
+                expected as u64
+            );
+            assert_eq!(read_n(&mut stream, READ_LEN), data[expected..][..READ_LEN]);
+
+            let back = -(expected as i64);
+            assert_eq!(
+                stream.seek(SeekFrom::Current(back)).unwrap(),
+                READ_LEN as u64
+            );
+            assert_eq!(read_n(&mut stream, READ_LEN), data[READ_LEN..][..READ_LEN]);
+
+            let before_start = -(LONG_LEN as i64);
+            let err = stream.seek(SeekFrom::Current(before_start)).unwrap_err();
+            assert_eq!(err.kind(), IoErrorKind::InvalidInput);
         })
         .await
         .unwrap();
