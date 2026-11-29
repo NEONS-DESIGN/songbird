@@ -47,6 +47,12 @@ use tracing::{debug, info, instrument, trace, warn};
 /// treated as dead and resumed.
 const MAX_MISSED_HEARTBEAT_ACKS: u32 = 2;
 
+/// Local patch: the voice heartbeat interval Discord documents, used when the
+/// gateway sends a zero or invalid one.
+const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(41_250);
+
+const MILLIS_PER_SEC: f64 = 1000.0;
+
 pub(crate) struct AuxNetwork {
     rx: Receiver<WsMessage>,
     ws_client: WsStream,
@@ -97,7 +103,7 @@ impl AuxNetwork {
             dont_send: false,
 
             ssrc,
-            heartbeat_interval: Duration::from_secs_f64(heartbeat_interval / 1000.0),
+            heartbeat_interval: heartbeat_interval_from_millis(heartbeat_interval),
 
             speaking: SpeakingState::empty(),
             last_heartbeat_nonce: None,
@@ -167,7 +173,7 @@ impl AuxNetwork {
                             *interconnect = i;
                         },
                         Ok(WsMessage::SetKeepalive(keepalive)) => {
-                            self.heartbeat_interval = Duration::from_secs_f64(keepalive / 1000.0);
+                            self.heartbeat_interval = heartbeat_interval_from_millis(keepalive);
                             next_heartbeat = self.next_heartbeat();
                         },
                         Ok(WsMessage::Speaking(is_speaking)) => {
@@ -761,6 +767,23 @@ pub(crate) async fn runner(mut interconnect: Interconnect, mut aux: AuxNetwork) 
     trace!("WS thread finished.");
 }
 
+/// Converts the heartbeat interval sent by the voice gateway (in milliseconds).
+///
+/// Local patch: `Duration::from_secs_f64` panics on a negative or non-finite value,
+/// and a zero interval would send heartbeats in a hot loop.
+fn heartbeat_interval_from_millis(millis: f64) -> Duration {
+    match Duration::try_from_secs_f64(millis / MILLIS_PER_SEC) {
+        Ok(interval) if !interval.is_zero() => interval,
+        _ => {
+            warn!(
+                "Invalid heartbeat interval {millis}ms; using {:?}.",
+                DEFAULT_HEARTBEAT_INTERVAL
+            );
+            DEFAULT_HEARTBEAT_INTERVAL
+        },
+    }
+}
+
 fn ws_error_is_not_final(err: &WsError) -> bool {
     match err {
         #[cfg(feature = "tungstenite")]
@@ -1107,5 +1130,25 @@ mod tests {
         );
         assert!(outbox.is_empty());
         assert_eq!(current_version(&state), davey::DAVE_PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn heartbeat_interval_is_converted_from_millis() {
+        const HELLO_INTERVAL_MS: f64 = 13_750.0;
+
+        assert_eq!(
+            heartbeat_interval_from_millis(HELLO_INTERVAL_MS),
+            Duration::from_millis(13_750)
+        );
+    }
+
+    #[test]
+    fn invalid_heartbeat_interval_falls_back_to_default() {
+        for millis in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+            assert_eq!(
+                heartbeat_interval_from_millis(millis),
+                DEFAULT_HEARTBEAT_INTERVAL
+            );
+        }
     }
 }
