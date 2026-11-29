@@ -68,24 +68,30 @@ impl<A: MediaSource> Seek for RawAdapter<A> {
             let target_pos = match pos {
                 SeekFrom::Start(p) => p,
                 SeekFrom::End(_) => return Err(IoErrorKind::Unsupported.into()),
-                SeekFrom::Current(p) if p.unsigned_abs() > self.pos =>
-                    return Err(IoErrorKind::InvalidInput.into()),
-                SeekFrom::Current(p) => (self.pos as i64 + p) as u64,
+                // Local patch: only a negative offset past the start is invalid. Any
+                // positive offset larger than the current position was rejected.
+                SeekFrom::Current(p) => self
+                    .pos
+                    .checked_add_signed(p)
+                    .ok_or(IoErrorKind::InvalidInput)?,
             };
 
-            let out = if target_pos as usize <= self.prepend.len() {
-                self.inner.rewind().map(|()| 0)
+            // Local patch: the inner source does not contain the header, so positions
+            // past it must be shifted back by its length (and forward again on return).
+            let header_len = self.prepend.len() as u64;
+            let out = if target_pos <= header_len {
+                self.inner.rewind().map(|()| target_pos)
             } else {
-                self.inner.seek(SeekFrom::Start(target_pos))
+                self.inner
+                    .seek(SeekFrom::Start(target_pos - header_len))
+                    .map(|a| a + header_len)
             };
 
-            match out {
-                Ok(0) => self.pos = target_pos,
-                Ok(a) => self.pos = a + self.prepend.len() as u64,
-                _ => {},
+            if let Ok(new_pos) = out {
+                self.pos = new_pos;
             }
 
-            out.map(|_| self.pos)
+            out
         } else {
             Err(IoErrorKind::Unsupported.into())
         }
@@ -109,5 +115,57 @@ impl<A: MediaSource + Send + Sync + 'static> From<RawAdapter<A>> for Input {
         });
 
         Input::Live(live, None)
+    }
+}
+
+// Local patch: seeks must account for the header, and allow forward relative seeks.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const DATA_LEN: u8 = 100;
+    const SAMPLE_RATE: u32 = 48_000;
+    const CHANNELS: u32 = 2;
+
+    fn adapter() -> RawAdapter<Cursor<Vec<u8>>> {
+        RawAdapter::new(Cursor::new((0..DATA_LEN).collect()), SAMPLE_RATE, CHANNELS)
+    }
+
+    fn next_byte(adapter: &mut RawAdapter<Cursor<Vec<u8>>>) -> u8 {
+        let mut byte = [0u8; 1];
+        adapter.read_exact(&mut byte).unwrap();
+        byte[0]
+    }
+
+    #[test]
+    fn seek_skips_header_in_inner_source() {
+        let header_len = FMT_HEADER.len() as u64;
+        let mut adapter = adapter();
+
+        assert_eq!(
+            adapter.seek(SeekFrom::Start(header_len + 10)).unwrap(),
+            header_len + 10
+        );
+        assert_eq!(next_byte(&mut adapter), 10);
+
+        assert_eq!(adapter.seek(SeekFrom::Current(5)).unwrap(), header_len + 16);
+        assert_eq!(next_byte(&mut adapter), 16);
+
+        assert_eq!(
+            adapter.seek(SeekFrom::Start(header_len)).unwrap(),
+            header_len
+        );
+        assert_eq!(next_byte(&mut adapter), 0);
+
+        assert_eq!(adapter.seek(SeekFrom::Start(0)).unwrap(), 0);
+        assert_eq!(next_byte(&mut adapter), FMT_HEADER[0]);
+
+        // From position 1, a forward seek past the current position must be allowed.
+        assert_eq!(adapter.seek(SeekFrom::Current(20)).unwrap(), 21);
+        assert_eq!(next_byte(&mut adapter), 21 - FMT_HEADER.len() as u8);
+
+        let err = adapter.seek(SeekFrom::Current(-100)).unwrap_err();
+        assert_eq!(err.kind(), IoErrorKind::InvalidInput);
     }
 }
