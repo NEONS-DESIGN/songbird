@@ -1,7 +1,6 @@
 use crate::input::AudioStreamError;
 use async_trait::async_trait;
-use flume::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
-use futures::{future::Either, stream::FuturesUnordered, FutureExt, StreamExt};
+use flume::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use parking_lot::Mutex;
 use ringbuf::{storage::Heap, traits::*, *};
 use std::{
@@ -120,16 +119,15 @@ impl AsyncAdapterSink {
             }
 
             let msg = if blocked || hit_end {
-                let mut fs = FuturesUnordered::new();
-                fs.push(Either::Left(self.req_rx.recv_async()));
-                fs.push(Either::Right(self.notify_rx.notified().map(|()| {
-                    let o: Result<AdapterRequest, RecvError> = Ok(AdapterRequest::Wake);
-                    o
-                })));
-
-                match fs.next().await {
-                    Some(Ok(a)) => a,
-                    _ => break,
+                // Local patch: wait on both without allocating a FuturesUnordered on every
+                // wait. Requests come first; an unconsumed wake-up stays stored in `Notify`.
+                tokio::select! {
+                    biased;
+                    req = self.req_rx.recv_async() => match req {
+                        Ok(a) => a,
+                        Err(_) => break,
+                    },
+                    () = self.notify_rx.notified() => AdapterRequest::Wake,
                 }
             } else {
                 match self.req_rx.try_recv() {
