@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use discortp::rtp::{MutableRtpPacket, RtpPacket};
 use flume::{SendError, TryRecvError};
 use tokio::time::Instant as TokInstant;
+use tracing::{debug, warn};
 
 use crate::{
     constants::*,
@@ -114,6 +115,9 @@ impl Worker {
 
 const PACKETS_PER_BLOCK: usize = 16;
 const MEMORY_CULL_TIMER: Duration = Duration::from_secs(10);
+/// Local patch: how many timesteps a worker may fall behind its deadline before it stops
+/// trying to catch up and restarts its clock from the present.
+const MAX_DEADLINE_LAG_STEPS: u32 = 5;
 
 /// A synchronous thread responsible for mixing, encoding, encrypting, and
 /// sending the audio output of many `Mixer`s.
@@ -139,6 +143,9 @@ pub struct Live {
     tx: Sender<SchedulerMessage>,
 
     excess_buffer_cull_time: Option<Instant>,
+
+    /// Local patch: number of times the deadline was reset after a stall (for logging).
+    deadline_resyncs: u64,
 }
 
 #[allow(missing_docs)]
@@ -179,6 +186,8 @@ impl Live {
             tx,
 
             excess_buffer_cull_time: None,
+
+            deadline_resyncs: 0,
         }
     }
 
@@ -292,6 +301,8 @@ impl Live {
             None | Some((_, TickStyle::Timed)) => {
                 std::thread::sleep(self.deadline.saturating_duration_since(Instant::now()));
                 self.deadline += TIMESTEP_LENGTH;
+                // Local patch: see the non-test version.
+                self.resync_deadline_after_stall(Instant::now());
             },
             Some((m, TickStyle::UntimedWithExecLimit(rx))) => {
                 if m.remaining_loops.is_none() {
@@ -317,6 +328,31 @@ impl Live {
     fn _march_deadline(&mut self) {
         std::thread::sleep(self.deadline.saturating_duration_since(Instant::now()));
         self.deadline += TIMESTEP_LENGTH;
+        // Local patch: without a bound, a worker that stalled (e.g. the process was suspended)
+        // sends its whole backlog back-to-back without sleeping.
+        self.resync_deadline_after_stall(Instant::now());
+    }
+
+    /// Local patch: reset the deadline to `now` if it lags more than `MAX_DEADLINE_LAG_STEPS`.
+    #[inline]
+    fn resync_deadline_after_stall(&mut self, now: Instant) {
+        let lag = now.saturating_duration_since(self.deadline);
+        if lag > TIMESTEP_LENGTH * MAX_DEADLINE_LAG_STEPS {
+            self.deadline = now;
+            self.deadline_resyncs = self.deadline_resyncs.saturating_add(1);
+            if self.deadline_resyncs == 1 {
+                warn!(
+                    ?lag,
+                    "Mixer worker fell behind its deadline, skipping the backlog"
+                );
+            } else {
+                debug!(
+                    ?lag,
+                    resyncs = self.deadline_resyncs,
+                    "Mixer worker fell behind its deadline, skipping the backlog"
+                );
+            }
+        }
     }
 
     #[inline]
@@ -738,6 +774,23 @@ mod test {
         let rtp = RtpPacket::new(&sched.core.packets[0][..]).unwrap();
         let expected = (parked_for.as_secs_f64() * SAMPLE_RATE_RAW as f64) as u32;
         assert_eq!(rtp.get_timestamp(), expected.into());
+    }
+
+    // Local patch: a long stall resets the deadline instead of bursting the backlog.
+    #[tokio::test]
+    async fn deadline_resyncs_after_long_stall() {
+        let mut sched = MockScheduler::new(None);
+        let start = sched.core.deadline;
+
+        // A short lag is caught up on as usual.
+        let small_lag = start + TIMESTEP_LENGTH * MAX_DEADLINE_LAG_STEPS;
+        sched.core.resync_deadline_after_stall(small_lag);
+        assert_eq!(sched.core.deadline, start);
+
+        let stalled = start + TIMESTEP_LENGTH * (MAX_DEADLINE_LAG_STEPS + 1);
+        sched.core.resync_deadline_after_stall(stalled);
+        assert_eq!(sched.core.deadline, stalled);
+        assert_eq!(sched.core.deadline_resyncs, 1);
     }
 
     #[tokio::test]
