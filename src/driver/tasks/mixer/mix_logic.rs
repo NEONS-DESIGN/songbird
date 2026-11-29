@@ -144,9 +144,10 @@ pub fn mix_symph_indiv(
                 let ratio = (out_len as f32) / (resample_scratch.frames() as f32);
                 let out_samples = (ratio * (in_len as f32)).round() as usize;
 
-                mix_resampled(&rs.out_buf, symph_mix, samples_written, volume);
+                let mixed = mix_resampled(&rs.out_buf, symph_mix, samples_written, volume);
 
-                samples_written += out_samples;
+                // Local patch: never count more than was mixed into the frame.
+                samples_written += out_samples.min(mixed);
             }
 
             break;
@@ -402,7 +403,12 @@ fn mix_resampled(
     dest_pos: usize,
     volume: f32,
 ) -> usize {
-    let mix_ct = source[0].len();
+    // Local patch: stop at the end of the frame. A chunk is one resampler output (half a
+    // frame), so this only cuts one which starts mid-frame: e.g. when a stream switches
+    // from 48 kHz to another rate within a frame. Upstream sliced past the end and panicked.
+    let mix_ct = source[0]
+        .len()
+        .min(target.frames().saturating_sub(dest_pos));
 
     let target_chans = target.spec().channels().count();
     let target_mono = target_chans == 1;
@@ -645,6 +651,19 @@ mod resample_tests {
     #[test]
     fn resamples_above_96khz() {
         assert_mixes_full_frames(192_000, 2);
+    }
+
+    #[test]
+    fn resampled_chunk_is_cut_at_end_of_frame() {
+        const DEST_POS: usize = 600;
+
+        let mut mix = stereo_buffer();
+        mix.render_silence(Some(MONO_FRAME_SIZE));
+        let chunk = vec![vec![1.0f32; RESAMPLE_OUTPUT_FRAME_SIZE]; 2];
+
+        let mixed = mix_resampled(&chunk, &mut mix, DEST_POS, 1.0);
+
+        assert_eq!(mixed, MONO_FRAME_SIZE - DEST_POS);
     }
 
     #[test]
