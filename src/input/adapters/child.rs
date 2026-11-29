@@ -71,20 +71,64 @@ impl Drop for ChildContainer {
 }
 
 fn cleanup_child_processes(mut children: Vec<Child>) {
-    let attempt = if let Some(child) = children.last_mut() {
-        child.kill()
-    } else {
-        return;
+    // Local patch: kill every process of the chain before waiting on any of them. Only
+    // the last one was killed, so waiting on an earlier process (e.g., one stuck on the
+    // network) could block the disposal thread forever. Errors are logged per process
+    // so that one failure does not skip the others.
+    for child in children.iter_mut().rev() {
+        if let Err(e) = child.kill() {
+            debug!("Error killing child process: {:?}", e);
+        }
+    }
+
+    for child in children.iter_mut().rev() {
+        if let Err(e) = child.wait() {
+            debug!("Error awaiting child process: {:?}", e);
+        }
+    }
+}
+
+// Local patch: tests for the child process cleanup.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
     };
 
-    let attempt = attempt.and_then(|()| {
-        children
-            .iter_mut()
-            .rev()
-            .try_for_each(|child| child.wait().map(|_| ()))
-    });
+    const LONG_RUN_SECS: &str = "30";
+    const DROP_LIMIT: Duration = Duration::from_secs(5);
 
-    if let Err(e) = attempt {
-        debug!("Error awaiting child process: {:?}", e);
+    fn long_running(stdout: Stdio) -> Child {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("ping");
+            cmd.args(["-n", LONG_RUN_SECS, "127.0.0.1"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = Command::new("sleep");
+            cmd.arg(LONG_RUN_SECS);
+            cmd
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    #[ntest::timeout(20_000)]
+    fn drop_kills_every_child() {
+        let container = ChildContainer::new(vec![
+            long_running(Stdio::piped()),
+            long_running(Stdio::piped()),
+        ]);
+        let start = Instant::now();
+        drop(container);
+        assert!(start.elapsed() < DROP_LIMIT);
     }
 }
