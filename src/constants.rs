@@ -40,6 +40,9 @@ pub(crate) const OPUS_PASSTHROUGH_STRIKE_LIMIT: u8 = 3;
 
 /// Local patch: packets in a row which may fail to decode (and are skipped) before the
 /// track ends with the error. 50 packets of 20ms are about one second of audio.
+///
+/// Also the most packets skipped within one mix of a track: the frame is then finished with
+/// what was mixed, and the track goes on at the next tick.
 #[cfg(feature = "driver")]
 pub(crate) const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 50;
 
