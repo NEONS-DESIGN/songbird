@@ -4,8 +4,26 @@ use crate::{
     tracks::{ReadyState, TrackHandle, TrackState},
 };
 use enum_map::EnumMap;
-use std::collections::{BinaryHeap, HashMap};
-use tracing::info;
+use futures::FutureExt;
+use std::{
+    collections::{BinaryHeap, HashMap},
+    panic::AssertUnwindSafe,
+};
+use tracing::{error, info};
+
+/// Runs an event handler, treating a panic as `None` (the handler is kept).
+///
+/// Local patch: a panicking handler used to kill the event task, and with it every
+/// global handler of the driver (and the bucket being fired, taken out of the store).
+async fn act_catching_panics(evt: &EventData, ctx: &EventContext<'_>) -> Option<Event> {
+    AssertUnwindSafe(evt.action.act(ctx))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            error!(event = ?evt.event, "Event handler panicked; keeping it registered.");
+            None
+        })
+}
 
 #[derive(Debug, Default)]
 /// Storage for [`EventData`], designed to be used for both local and global contexts.
@@ -86,7 +104,7 @@ impl EventStore {
                 .expect("Can only succeed due to peek = Some(...).");
 
             let old_evt_type = evt.event;
-            if let Some(new_evt_type) = evt.action.act(&ctx).await {
+            if let Some(new_evt_type) = act_catching_panics(&evt, &ctx).await {
                 evt.event = new_evt_type;
                 self.add_event(evt, now);
             } else if let Event::Periodic(d, _) = old_evt_type {
@@ -131,7 +149,7 @@ impl EventStore {
                 // moved the handler into the (taken) Vec that is overwritten below, and
                 // `Some(Event::Cancel)` never removed it. A different event always maps
                 // to another bucket, the timed heap, or is dropped (Cancel).
-                match evt.action.act(&ctx).await {
+                match act_catching_panics(evt, &ctx).await {
                     Some(new_evt_type) if evt.event != new_evt_type => {
                         let mut evt = events.remove(i);
 
@@ -311,6 +329,47 @@ mod tests {
         }
 
         calls.load(Ordering::Relaxed)
+    }
+
+    struct Panicker {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EventHandler for Panicker {
+        async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            panic!("handler panic for the test");
+        }
+    }
+
+    // Local patch: a panicking handler neither kills the caller nor is dropped.
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn panicking_handler_is_kept() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut store = EventStore::new_local();
+        store.add_event(
+            EventData::new(
+                Event::Track(TrackEvent::End),
+                Panicker {
+                    calls: calls.clone(),
+                },
+            ),
+            Duration::ZERO,
+        );
+
+        for _ in 0..2 {
+            store
+                .process_untimed(
+                    Duration::ZERO,
+                    TrackEvent::End.into(),
+                    EventContext::Track(&[]),
+                )
+                .await;
+        }
+
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
