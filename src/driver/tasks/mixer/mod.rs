@@ -116,6 +116,15 @@ fn lock_dave_session(
     })
 }
 
+/// Local patch: bytes to keep free after an Opus frame for DAVE, given its protocol version.
+fn dave_overhead(dave_version: u16) -> usize {
+    if dave_version == 0 {
+        0
+    } else {
+        DAVE_MAX_FRAME_OVERHEAD
+    }
+}
+
 /// Local patch: count a DAVE encryption failure, warning only on the first one of a run.
 fn note_dave_encrypt_failure(failures: &mut u32, reason: &dyn Debug) {
     *failures = failures.saturating_add(1);
@@ -687,6 +696,9 @@ impl Mixer {
         let crypto_mode = conn.crypto_state.kind();
         let first_payload_byte = crypto_mode.payload_prefix_len();
         let total_payload_space = payload.len() - crypto_mode.payload_suffix_len();
+        // Local patch: leave room for the DAVE overhead, so an encoded frame always fits
+        // once end-to-end encrypted.
+        let encode_space = total_payload_space - dave_overhead(dave_version);
 
         // If passthrough, Opus payload in place already.
         // Else encode into buffer with space for AEAD encryption headers.
@@ -694,7 +706,7 @@ impl Mixer {
             MixType::Passthrough(opus_len) => opus_len,
             MixType::MixedPcm(_samples) => self.encoder.encode_float(
                 &send_buffer[..self.config.mix_mode.sample_count_in_frame()],
-                &mut payload[first_payload_byte..total_payload_space],
+                &mut payload[first_payload_byte..encode_space],
             )?,
         };
 
@@ -859,7 +871,18 @@ impl Mixer {
                 (Blame: VOICE_PACKET_MAX?)",
         );
         let payload = rtp.payload_mut();
-        let opus_frame = &mut payload[self.crypto_mode().payload_prefix_len()..];
+        // Local patch: the passthrough slot must end before the space needed by transport
+        // encryption (tag + nonce) and DAVE. Without this, a near-maximum Opus packet passed
+        // the size check and later overran the payload in `write_packet_nonce`.
+        let crypto_mode = self.crypto_mode();
+        let dave_version = self
+            .conn_active
+            .as_ref()
+            .map_or(0, |conn| conn.dave_protocol_version.load(Ordering::Relaxed));
+        let opus_end = payload
+            .len()
+            .saturating_sub(crypto_mode.payload_suffix_len() + dave_overhead(dave_version));
+        let opus_frame = &mut payload[crypto_mode.payload_prefix_len()..opus_end];
 
         // Opus frame passthrough.
         // This requires that we have only one PLAYING track, who has volume 1.0, and an
