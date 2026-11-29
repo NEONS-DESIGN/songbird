@@ -273,10 +273,8 @@ impl Read for AsyncAdapterStream {
                     self.bytes_known_present.store(false, Ordering::Relaxed);
                     self.check_dropped()?;
                 },
-                a => {
-                    println!("Misc err {a:?}");
-                    return a;
-                },
+                // Local patch: return other errors without printing to stdout.
+                a => return a,
             }
         }
     }
