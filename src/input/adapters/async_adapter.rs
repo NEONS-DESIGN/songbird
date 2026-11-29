@@ -245,6 +245,12 @@ impl AsyncAdapterStream {
 
 impl Read for AsyncAdapterStream {
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+        // Local patch: the ring buffer reports WouldBlock for an empty buffer, which made
+        // a zero-length read wait for bytes forever once the async half was blocked.
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
         loop {
             let block = !(self.bytes_known_present.load(Ordering::Relaxed)
                 || self.finalised.load(Ordering::Relaxed));
@@ -496,6 +502,19 @@ mod tests {
             let mut rest = vec![];
             stream.read_to_end(&mut rest).unwrap();
             assert_eq!(rest, data[target..]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ntest::timeout(10_000)]
+    async fn zero_length_read_returns_at_once() {
+        let (mut stream, data) = make_stream(LONG_LEN);
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(read_n(&mut stream, READ_LEN), data[..READ_LEN]);
+            assert_eq!(stream.read(&mut []).unwrap(), 0);
+            assert_eq!(read_n(&mut stream, READ_LEN), data[READ_LEN..][..READ_LEN]);
         })
         .await
         .unwrap();
