@@ -31,6 +31,7 @@ use std::{
         atomic::{AtomicU16, Ordering},
         Arc,
         RwLock,
+        RwLockWriteGuard,
     },
     time::Duration,
 };
@@ -344,6 +345,8 @@ pub(crate) struct DaveState {
     recognized_user_ids: HashSet<UserId>,
     user_id: u64,
     channel_id: u64,
+    // Local patch: set when the session was destroyed because its lock was poisoned.
+    session_lost: bool,
 }
 
 impl DaveState {
@@ -364,6 +367,7 @@ impl DaveState {
             recognized_user_ids,
             user_id,
             channel_id,
+            session_lost: false,
         }
     }
 
@@ -383,6 +387,33 @@ impl DaveState {
         value: GatewayEvent,
         outbox: &mut Vec<Outgoing>,
     ) -> Option<GatewayEvent> {
+        // Local patch: a panic elsewhere may leave the session half-updated. Once it
+        // has been destroyed, start over instead of acting on this event, and drop
+        // any reply that was based on the destroyed session.
+        if self.session.is_poisoned() {
+            drop(self.write_session());
+        }
+        if self.session_lost {
+            self.replace_lost_session(outbox);
+            return None;
+        }
+
+        let queued = outbox.len();
+        let rest = self.handle_event(value, outbox);
+
+        if self.session_lost {
+            outbox.truncate(queued);
+            self.replace_lost_session(outbox);
+        }
+
+        rest
+    }
+
+    fn handle_event(
+        &mut self,
+        value: GatewayEvent,
+        outbox: &mut Vec<Outgoing>,
+    ) -> Option<GatewayEvent> {
         match value {
             GatewayEvent::DavePrepareTransition(ev) => {
                 self.pending_transitions
@@ -394,7 +425,7 @@ impl DaveState {
                     self.execute_transition(ev.transition_id);
                 } else {
                     if ev.protocol_version == 0 {
-                        if let Some(ref mut dave_session) = *self.session.write().unwrap() {
+                        if let Some(ref mut dave_session) = *self.write_session() {
                             dave_session.set_passthrough_mode(true, Some(120));
                         }
                     }
@@ -416,7 +447,7 @@ impl DaveState {
                 }
             },
             GatewayEvent::DaveMlsExternalSender(ev) => {
-                if let Some(ref mut dave_session) = *self.session.write().unwrap() {
+                if let Some(ref mut dave_session) = *self.write_session() {
                     if let Err(e) = dave_session.set_external_sender(&ev.external_sender) {
                         warn!(error = ?e, "error setting MLS external sender");
                     }
@@ -428,7 +459,7 @@ impl DaveState {
                     DaveMlsProposalsOperationType::Revoke => davey::ProposalsOperationType::REVOKE,
                 };
                 let recognized_user_ids = self.recognized_user_id_list();
-                let result = if let Some(ref mut dave_session) = *self.session.write().unwrap() {
+                let result = if let Some(ref mut dave_session) = *self.write_session() {
                     match dave_session.process_proposals(
                         operation_type,
                         &ev.proposals,
@@ -497,6 +528,25 @@ impl DaveState {
         None
     }
 
+    /// Locks the session for writing, noting whether it had to be destroyed.
+    fn write_session(&mut self) -> RwLockWriteGuard<'_, Option<davey::DaveSession>> {
+        let (guard, lost) = write_dave_session(&self.session);
+        self.session_lost |= lost;
+        guard
+    }
+
+    /// Local patch: starts over after the session was destroyed, with a fresh one
+    /// and key package. The protocol version is kept on purpose: with a non-zero
+    /// version and no key, frames are withheld, while version 0 means plaintext.
+    fn replace_lost_session(&mut self, outbox: &mut Vec<Outgoing>) {
+        self.session_lost = false;
+        self.pending_transitions.clear();
+
+        if let Err(e) = self.reinit(outbox) {
+            warn!(error = ?e, "failed to replace the destroyed DAVE session");
+        }
+    }
+
     /// Includes our own ID, which is added when this state is created.
     fn recognized_user_id_list(&self) -> Vec<u64> {
         self.recognized_user_ids.iter().map(|u| u.0).collect()
@@ -508,7 +558,7 @@ impl DaveState {
         &mut self,
         commit_message: &[u8],
     ) -> Option<Result<bool, davey::errors::ProcessCommitError>> {
-        let mut dave_session_lock = self.session.write().unwrap();
+        let mut dave_session_lock = self.write_session();
         let dave_session = (*dave_session_lock).as_mut()?;
 
         Some(dave_session.process_commit(commit_message))
@@ -520,7 +570,7 @@ impl DaveState {
     ) -> Option<Result<(), davey::errors::ProcessWelcomeError>> {
         let recognized_user_ids = self.recognized_user_id_list();
 
-        let mut dave_session_lock = self.session.write().unwrap();
+        let mut dave_session_lock = self.write_session();
         let dave_session = (*dave_session_lock).as_mut()?;
 
         Some(dave_session.process_welcome(welcome, Some(&recognized_user_ids)))
@@ -531,7 +581,7 @@ impl DaveState {
     /// The encryption key only changes once the transition is executed
     /// (immediately for transition ID 0).
     fn prepare_transition(&mut self, transition_id: u16, protocol_version: u16) {
-        if let Some(ref mut dave_session) = *self.session.write().unwrap() {
+        if let Some(ref mut dave_session) = *self.write_session() {
             if let Err(e) = dave_session.prepare_transition(transition_id, protocol_version) {
                 warn!(error = ?e, "failed to prepare DAVE transition {transition_id}");
             }
@@ -569,7 +619,7 @@ impl DaveState {
             outbox.push(Outgoing::Binary(GatewayEvent::DaveMlsKeyPackage(
                 DaveMlsKeyPackage { key_package },
             )));
-        } else if let Some(ref mut dave_session) = *self.session.write().unwrap() {
+        } else if let Some(ref mut dave_session) = *self.write_session() {
             dave_session.reset()?;
             dave_session.set_passthrough_mode(true, Some(10));
         }
@@ -586,7 +636,7 @@ impl DaveState {
 
         self.protocol_version.store(new_version, Ordering::Relaxed);
 
-        if let Some(ref mut dave_session) = *self.session.write().unwrap() {
+        if let Some(ref mut dave_session) = *self.write_session() {
             // davey already applied transition 0 while preparing it.
             if transition_id > 0 {
                 if let Err(e) = dave_session.execute_transition(transition_id) {
@@ -640,6 +690,26 @@ fn ws_error_is_not_final(err: &WsError) -> bool {
     }
 }
 
+/// Locks the shared DAVE session for writing, and returns whether it was destroyed.
+///
+/// Local patch: a panic elsewhere while holding the lock poisons it, and the
+/// session may then hold half-updated MLS state. Instead of panicking with
+/// `unwrap()` or reusing it, destroy the session (fail closed) and clear the poison.
+fn write_dave_session(
+    dave_session: &RwLock<Option<davey::DaveSession>>,
+) -> (RwLockWriteGuard<'_, Option<davey::DaveSession>>, bool) {
+    match dave_session.write() {
+        Ok(guard) => (guard, false),
+        Err(poisoned) => {
+            warn!("DAVE session lock was poisoned; destroying the session");
+            let mut guard = poisoned.into_inner();
+            *guard = None;
+            dave_session.clear_poison();
+            (guard, true)
+        },
+    }
+}
+
 /// Reinitialises the shared DAVE session, or creates it if there is none, and
 /// returns a fresh key package to announce.
 fn reinit_or_create_dave_session(
@@ -650,7 +720,7 @@ fn reinit_or_create_dave_session(
 ) -> Result<Vec<u8>, DaveReinitError> {
     // Local patch: take the write lock once. The guard of an `if let` scrutinee
     // lives until the end of its `else` block, so locking again there deadlocked.
-    let mut guard = dave_session.write().unwrap();
+    let (mut guard, _) = write_dave_session(dave_session);
 
     if let Some(ref mut session) = *guard {
         session.reinit(dave_protocol_version, user_id, channel_id, None)?;
@@ -864,5 +934,33 @@ mod tests {
 
         assert!(matches!(rest, Some(GatewayEvent::Resumed)));
         assert!(outbox.is_empty());
+    }
+
+    #[test]
+    #[ntest::timeout(10_000)]
+    fn poisoned_session_is_replaced_without_acting() {
+        let mut state = dave_state(Some(new_session()), davey::DAVE_PROTOCOL_VERSION);
+        let session = state.session.clone();
+
+        let poisoner = std::thread::spawn(move || {
+            let _guard = session.write();
+            panic!("poison the DAVE session lock");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(state.session.is_poisoned());
+
+        let outbox = process(
+            &mut state,
+            GatewayEvent::from(DavePrepareTransition {
+                protocol_version: davey::DAVE_PROTOCOL_VERSION,
+                transition_id: TRANSITION_ID,
+            }),
+        );
+
+        assert!(matches!(outbox.as_slice(), [m] if is_key_package(m)));
+        assert!(!state.session.is_poisoned());
+        assert!(state.session.read().unwrap().is_some());
+        assert_eq!(current_version(&state), davey::DAVE_PROTOCOL_VERSION);
+        assert!(state.pending_transitions.is_empty());
     }
 }
