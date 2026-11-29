@@ -533,7 +533,6 @@ impl DaveState {
     /// version and no key, frames are withheld, while version 0 means plaintext.
     fn replace_lost_session(&mut self, outbox: &mut Vec<Outgoing>) {
         self.session_lost = false;
-        self.pending_transitions.clear();
 
         if let Err(e) = self.reinit(outbox) {
             warn!(error = ?e, "failed to replace the destroyed DAVE session");
@@ -590,6 +589,9 @@ impl DaveState {
     /// (opcode 31), so the voice gateway re-adds us, and starts over with a fresh
     /// key package.
     fn reject_transition(&mut self, transition_id: u16, outbox: &mut Vec<Outgoing>) {
+        // Local patch: the rejected transition must not be executed later.
+        self.pending_transitions.remove(&transition_id);
+
         outbox.push(Outgoing::Json(GatewayEvent::from(
             DaveMlsInvalidCommitWelcome { transition_id },
         )));
@@ -621,6 +623,13 @@ impl DaveState {
     }
 
     fn reinit(&mut self, outbox: &mut Vec<Outgoing>) -> Result<(), DaveReinitError> {
+        // Local patch: drop transitions to version 0 prepared for the old group: a
+        // stale `(id, 0)` executed later would set version 0, which means plaintext.
+        // Keep upgrades: dropping one would leave version 0 when the gateway expects
+        // E2EE, while executing it sets a non-zero version, and with no usable key
+        // yet frames are withheld (fail closed).
+        self.pending_transitions.retain(|_, version| *version != 0);
+
         let protocol_version = self.protocol_version.load(Ordering::Relaxed);
 
         if let Some(dave_protocol_version) = NonZeroU16::new(protocol_version) {
@@ -984,5 +993,50 @@ mod tests {
         assert!(state.session.read().unwrap().is_some());
         assert_eq!(current_version(&state), davey::DAVE_PROTOCOL_VERSION);
         assert!(state.pending_transitions.is_empty());
+    }
+
+    #[test]
+    #[ntest::timeout(10_000)]
+    fn first_epoch_drops_stale_transitions() {
+        let mut state = dave_state(Some(new_session()), davey::DAVE_PROTOCOL_VERSION);
+
+        let outbox = process(
+            &mut state,
+            GatewayEvent::from(DavePrepareTransition {
+                protocol_version: 0,
+                transition_id: TRANSITION_ID,
+            }),
+        );
+        assert_eq!(outbox.len(), 1);
+        assert!(state.pending_transitions.contains_key(&TRANSITION_ID));
+
+        // An upgrade must survive: dropping it would leave version 0 (plaintext).
+        const UPGRADE_TRANSITION_ID: u16 = 8;
+        state
+            .pending_transitions
+            .insert(UPGRADE_TRANSITION_ID, davey::DAVE_PROTOCOL_VERSION);
+
+        let outbox = process(
+            &mut state,
+            GatewayEvent::from(DavePrepareEpoch {
+                protocol_version: davey::DAVE_PROTOCOL_VERSION,
+                epoch: 1,
+            }),
+        );
+        assert!(matches!(outbox.as_slice(), [m] if is_key_package(m)));
+        assert!(!state.pending_transitions.contains_key(&TRANSITION_ID));
+        assert!(state
+            .pending_transitions
+            .contains_key(&UPGRADE_TRANSITION_ID));
+
+        // The stale downgrade to version 0 (plaintext) must not apply any more.
+        let outbox = process(
+            &mut state,
+            GatewayEvent::from(DaveExecuteTransition {
+                transition_id: TRANSITION_ID,
+            }),
+        );
+        assert!(outbox.is_empty());
+        assert_eq!(current_version(&state), davey::DAVE_PROTOCOL_VERSION);
     }
 }
