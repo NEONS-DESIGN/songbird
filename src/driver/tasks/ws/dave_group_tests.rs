@@ -2,7 +2,8 @@
 //! (opcode 30) by `DaveState` with a real MLS group, built with openmls as in
 //! davey's own tests: an accepted commit or welcome is prepared, reported as
 //! ready and later executed, while a failed commit is reported (opcode 31) and
-//! never left pending.
+//! never left pending. A session created after the external sender (opcode 25)
+//! arrived, or to replace a destroyed one, can still be welcomed.
 
 use super::{DaveState, Outgoing};
 use crate::model::Event as GatewayEvent;
@@ -366,5 +367,100 @@ fn welcome_is_prepared_then_executed() {
 
     assert!(outbox.is_empty());
     assert!(state.pending_transitions.is_empty());
+    assert!(can_encrypt(&state));
+}
+
+/// The welcome (opcode 30) of a group that another member created and added the
+/// owner of `key_package` to.
+fn welcome_from_creator(sender: &TestExternalSender, key_package: &[u8]) -> GatewayEvent {
+    let mut creator = member_session(sender, OTHER_USER_ID);
+    let commit_welcome = creator
+        .process_proposals(
+            davey::ProposalsOperationType::APPEND,
+            &sender.propose_add(INITIAL_EPOCH, key_package),
+            Some(&[OTHER_USER_ID, USER_ID]),
+        )
+        .unwrap()
+        .expect("the creator should produce a commit");
+    assert!(creator.process_commit(&commit_welcome.commit).unwrap());
+
+    GatewayEvent::from(DaveMlsWelcome {
+        transition_id: TRANSITION_ID,
+        welcome: commit_welcome
+            .welcome
+            .expect("adding a member should produce a welcome"),
+    })
+}
+
+fn only_key_package(outbox: &[Outgoing]) -> Vec<u8> {
+    let [Outgoing::Binary(GatewayEvent::DaveMlsKeyPackage(package))] = outbox else {
+        panic!("expected a key package, got {outbox:?}");
+    };
+    package.key_package.clone()
+}
+
+#[test]
+#[ntest::timeout(10_000)]
+fn replaced_session_keeps_external_sender() {
+    let sender = TestExternalSender::new(CHANNEL_ID);
+    let (mut state, _) = joined_state(&sender);
+    state.recognize_users(&[UserId(OTHER_USER_ID)]);
+
+    // The mixer destroys a poisoned session (and clears the poison).
+    *state.session.write().unwrap() = None;
+    let mut outbox = Vec::new();
+    assert!(state.recover_lost_session(&mut outbox));
+    let key_package = only_key_package(&outbox);
+
+    // The new session knows the external sender, so it can be welcomed.
+    let outbox = process(&mut state, welcome_from_creator(&sender, &key_package));
+
+    assert!(is_ready_for(&outbox, TRANSITION_ID), "got {outbox:?}");
+
+    let outbox = process(&mut state, execute());
+
+    assert!(outbox.is_empty());
+    assert!(can_encrypt(&state));
+}
+
+#[test]
+#[ntest::timeout(10_000)]
+fn external_sender_before_first_session_is_used() {
+    let sender = TestExternalSender::new(CHANNEL_ID);
+    // The session description said version 0, so there is no session yet.
+    let mut state = DaveState::new(
+        Arc::new(RwLock::new(None)),
+        Arc::new(AtomicU16::new(0)),
+        USER_ID,
+        CHANNEL_ID,
+    );
+    state.recognize_users(&[UserId(OTHER_USER_ID)]);
+
+    let outbox = process(
+        &mut state,
+        GatewayEvent::DaveMlsExternalSender(DaveMlsExternalSender {
+            external_sender: sender.marshalled(),
+        }),
+    );
+    assert!(outbox.is_empty());
+    assert!(state.session.read().unwrap().is_none());
+
+    let outbox = process(
+        &mut state,
+        GatewayEvent::from(DavePrepareEpoch {
+            protocol_version: protocol_version(),
+            epoch: 1,
+        }),
+    );
+    let key_package = only_key_package(&outbox);
+
+    let outbox = process(&mut state, welcome_from_creator(&sender, &key_package));
+
+    assert!(is_ready_for(&outbox, TRANSITION_ID), "got {outbox:?}");
+
+    let outbox = process(&mut state, execute());
+
+    assert!(outbox.is_empty());
+    assert_eq!(current_version(&state), protocol_version());
     assert!(can_encrypt(&state));
 }

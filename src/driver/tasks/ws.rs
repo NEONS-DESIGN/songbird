@@ -461,6 +461,11 @@ pub(crate) struct DaveState {
     channel_id: u64,
     // Local patch: set when the session was destroyed because its lock was poisoned.
     session_lost: bool,
+    // Local patch: the last external sender (opcode 25), kept even without a session.
+    // `DaveSession::new` starts without one (only `reinit` keeps it), so a session
+    // created later (on the first epoch, or to replace a destroyed one) gets it from
+    // here. Otherwise every welcome fails with `NoExternalSender` and no key is found.
+    external_sender: Option<Vec<u8>>,
 }
 
 impl DaveState {
@@ -482,6 +487,7 @@ impl DaveState {
             user_id,
             channel_id,
             session_lost: false,
+            external_sender: None,
         }
     }
 
@@ -571,6 +577,9 @@ impl DaveState {
                         warn!(error = ?e, "error setting MLS external sender");
                     }
                 }
+
+                // Local patch: also kept for a session created later.
+                self.external_sender = Some(ev.external_sender);
             },
             GatewayEvent::DaveMlsProposals(ev) => {
                 let operation_type = match ev.operation_type {
@@ -769,6 +778,7 @@ impl DaveState {
                 dave_protocol_version,
                 self.user_id,
                 self.channel_id,
+                self.external_sender.as_deref(),
             )?;
 
             outbox.push(Outgoing::Binary(GatewayEvent::DaveMlsKeyPackage(
@@ -874,11 +884,15 @@ fn ws_error_is_not_final(err: &WsError) -> bool {
 
 /// Reinitialises the shared DAVE session, or creates it if there is none, and
 /// returns a fresh key package to announce.
+///
+/// Local patch: a created session is given `external_sender` (the payload of the
+/// last opcode 25), which `reinit` keeps by itself but `DaveSession::new` does not.
 fn reinit_or_create_dave_session(
     dave_session: &RwLock<Option<davey::DaveSession>>,
     dave_protocol_version: NonZeroU16,
     user_id: u64,
     channel_id: u64,
+    external_sender: Option<&[u8]>,
 ) -> Result<Vec<u8>, DaveReinitError> {
     // Local patch: take the write lock once. The guard of an `if let` scrutinee
     // lives until the end of its `else` block, so locking again there deadlocked.
@@ -890,6 +904,16 @@ fn reinit_or_create_dave_session(
     } else {
         let mut session =
             davey::DaveSession::new(dave_protocol_version, user_id, channel_id, None)?;
+
+        // Local patch: without it, a welcome into this session cannot be processed.
+        // A failure is only logged: the key package is still announced, and a later
+        // opcode 25 sets the external sender again.
+        if let Some(external_sender) = external_sender {
+            if let Err(e) = session.set_external_sender(external_sender) {
+                warn!(error = ?e, "failed to set the MLS external sender on a new DAVE session");
+            }
+        }
+
         let key_package = session.create_key_package()?;
 
         *guard = Some(session);
@@ -927,9 +951,14 @@ mod tests {
     fn reinit_creates_missing_dave_session() {
         let dave_session = RwLock::new(None);
 
-        let key_package =
-            reinit_or_create_dave_session(&dave_session, protocol_version(), USER_ID, CHANNEL_ID)
-                .unwrap();
+        let key_package = reinit_or_create_dave_session(
+            &dave_session,
+            protocol_version(),
+            USER_ID,
+            CHANNEL_ID,
+            None,
+        )
+        .unwrap();
 
         assert!(!key_package.is_empty());
         assert!(dave_session.read().unwrap().is_some());
@@ -942,9 +971,14 @@ mod tests {
             davey::DaveSession::new(protocol_version(), USER_ID, CHANNEL_ID, None).unwrap();
         let dave_session = RwLock::new(Some(session));
 
-        let key_package =
-            reinit_or_create_dave_session(&dave_session, protocol_version(), USER_ID, CHANNEL_ID)
-                .unwrap();
+        let key_package = reinit_or_create_dave_session(
+            &dave_session,
+            protocol_version(),
+            USER_ID,
+            CHANNEL_ID,
+            None,
+        )
+        .unwrap();
 
         assert!(!key_package.is_empty());
         assert!(dave_session.read().unwrap().is_some());
