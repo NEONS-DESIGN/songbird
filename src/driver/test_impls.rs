@@ -8,7 +8,6 @@ use super::{
 use crate::{
     constants::*,
     input::{
-        cached::Compressed,
         codecs::{get_codec_registry, get_probe},
         RawAdapter,
     },
@@ -167,8 +166,12 @@ impl Mixer {
         out
     }
 
+    // Local patch: needs `Compressed`, which is behind `cached`.
+    #[cfg(feature = "cached")]
     #[must_use]
     pub fn test_with_opus(handle: &Handle) -> DummyMixer {
+        use crate::input::cached::Compressed;
+
         // should add a single opus-based track.
         // make this fully loaded to prevent any perf cost there.
         let mut out = Self::mock(handle.clone(), false);

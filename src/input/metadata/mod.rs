@@ -5,7 +5,10 @@ use std::time::Duration;
 use symphonia::core::meta::Metadata as ContainerMetadata;
 
 pub(crate) mod ffprobe;
+// Local patch: yt-dlp metadata is only used by `YoutubeDl` (`builtin-sources`).
+#[cfg(feature = "builtin-sources")]
 mod ytdl;
+#[cfg(feature = "builtin-sources")]
 pub use ytdl::Output as YoutubeDlOutput;
 
 use super::Parsed;

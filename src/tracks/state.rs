@@ -37,7 +37,8 @@ impl TrackState {
     }
 }
 
-#[cfg(test)]
+// Local patch: this test needs `YoutubeDl` (`builtin-sources`).
+#[cfg(all(test, feature = "builtin-sources"))]
 mod tests {
     use super::*;
     use crate::{constants::test_data::YTDL_TARGET, driver::Driver, input::YoutubeDl, Config};

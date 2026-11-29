@@ -370,10 +370,14 @@ impl TrackQueueCore {
 mod tests {
     use crate::{
         driver::Driver,
-        input::{File, HttpRequest},
+        input::File,
         tracks::PlayMode,
         Config,
     };
+    // Local patch: `HttpRequest` is behind `builtin-sources`.
+    #[cfg(feature = "builtin-sources")]
+    use crate::input::HttpRequest;
+    #[cfg(feature = "builtin-sources")]
     use reqwest::Client;
     use std::time::Duration;
 
@@ -455,6 +459,7 @@ mod tests {
         assert_eq!(h2a.await.unwrap().playing, PlayMode::Play);
     }
 
+    #[cfg(feature = "builtin-sources")]
     #[tokio::test]
     #[ntest::timeout(15_000)]
     async fn next_track_plays_on_err() {

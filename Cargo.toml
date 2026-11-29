@@ -77,7 +77,9 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "test-util"] }
 
 [features]
 # Core features
-default = ["driver", "gateway", "rustls", "tungstenite"]
+# Local patch: `builtin-sources` and `cached` are split out of `driver` so that a build
+# without default features drops reqwest, stream_lib and streamcatcher.
+default = ["driver", "gateway", "rustls", "tungstenite", "builtin-sources", "cached"]
 gateway = [
     "dep:async-trait",
     "dep:dashmap",
@@ -102,14 +104,11 @@ driver = [
     "dep:nohash-hasher",
     "dep:parking_lot",
     "dep:rand",
-    "dep:reqwest",
     "dep:ringbuf",
     "dep:rubato",
     "dep:rusty_pool",
     "dep:serenity-voice-model",
     "dep:socket2",
-    "dep:stream_lib",
-    "dep:streamcatcher",
     "dep:symphonia",
     "dep:tokio",
     "dep:tokio-util",
@@ -120,7 +119,6 @@ driver = [
     "tokio?/io-util",
     "tokio?/macros",
     "tokio?/net",
-    "tokio?/process",
     "tokio?/rt",
     "tokio?/sync",
     "tokio?/time",
@@ -143,6 +141,16 @@ tungstenite = ["dep:tokio-tungstenite"]
 tws = ["dep:tokio-websockets"]
 twilight = ["dep:twilight-gateway", "dep:twilight-model"]
 
+# Local patch: HTTP, HLS and yt-dlp inputs (HttpRequest, HlsRequest, YoutubeDl).
+builtin-sources = [
+    "driver",
+    "dep:reqwest",
+    "dep:stream_lib",
+    "tokio?/process",
+]
+# Local patch: in-memory input caches (Memory, Compressed, Decompressed).
+cached = ["driver", "dep:streamcatcher"]
+
 # Behaviour altering features.
 builtin-queue = []
 receive = ["dep:bytes", "discortp?/demux", "discortp?/rtcp"]
@@ -163,7 +171,7 @@ harness = false
 [[bench]]
 name = "mixing-task"
 path = "benches/mixing-task.rs"
-required-features = ["internals"]
+required-features = ["internals", "cached"]
 harness = false
 
 [package.metadata.docs.rs]

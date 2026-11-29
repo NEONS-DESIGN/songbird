@@ -1,9 +1,15 @@
 mod file;
+// Local patch: network inputs are behind `builtin-sources` (the bot brings its own).
+#[cfg(feature = "builtin-sources")]
 mod hls;
+#[cfg(feature = "builtin-sources")]
 mod http;
+#[cfg(feature = "builtin-sources")]
 mod ytdl;
 
-pub use self::{file::*, hls::*, http::*, ytdl::*};
+pub use self::file::*;
+#[cfg(feature = "builtin-sources")]
+pub use self::{hls::*, http::*, ytdl::*};
 
 use std::{
     io::{ErrorKind as IoErrorKind, Result as IoResult, SeekFrom},
