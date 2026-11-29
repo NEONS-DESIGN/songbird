@@ -50,7 +50,10 @@ jobs:
             features: driver tungstenite rustls
             dont-test: true
           - name: gateway only
-            features: gateway serenity tungstenite rustls
+            features: gateway twilight tungstenite rustls
+            dont-test: true
+          - name: bot features
+            features: driver gateway twilight tungstenite rustls
             dont-test: true
     steps:
       - name: Checkout sources
@@ -130,18 +133,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libopus-dev
 
-      - name: Build serenity/voice
-        working-directory: examples
-        run: cargo build -p voice
-      - name: Build serenity/voice_events_queue
-        working-directory: examples
-        run: cargo build -p voice_events_queue
-      - name: Build serenity/voice_receive
-        working-directory: examples
-        run: cargo build -p voice_receive
-      - name: Build serenity/voice_cached_audio
-        working-directory: examples
-        run: cargo build -p voice_cached_audio
       - name: Build twilight
         working-directory: examples
         run: cargo build -p twilight

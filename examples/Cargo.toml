@@ -1,11 +1,6 @@
 [workspace]
-members = [
-    "serenity/voice",
-    "serenity/voice_cached_audio",
-    "serenity/voice_events_queue",
-    "serenity/voice_receive",
-    "twilight",
-]
+# Local patch: the serenity examples are left out (this fork drops the serenity integration).
+members = ["twilight"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -18,7 +13,7 @@ serenity = { features = [
     "rustls_backend",
 ], git = "https://github.com/serenity-rs/serenity", branch = "next" }
 songbird = { path = "../", version = "0.6", default-features = false }
-symphonia = { features = ["aac", "mp3", "isomp4", "alac"], version = "0.5.2" }
+symphonia = { features = ["aac", "mp3", "isomp4", "alac"], version = "0.6" }
 tokio = { features = [
     "macros",
     "rt-multi-thread",

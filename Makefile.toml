@@ -14,7 +14,7 @@ command = "cargo"
 dependencies = ["format"]
 
 [tasks.build-gateway]
-args = ["build", "--no-default-features", "--features", "gateway,serenity,rustls"]
+args = ["build", "--no-default-features", "--features", "gateway,twilight,rustls"]
 command = "cargo"
 dependencies = ["format"]
 
@@ -23,8 +23,14 @@ args = ["build", "--no-default-features", "--features", "driver,rustls,tungsteni
 command = "cargo"
 dependencies = ["format"]
 
+# Local patch: the feature set used by WataPachiBOT.
+[tasks.build-bot]
+args = ["build", "--no-default-features", "--features", "driver,gateway,twilight,rustls,tungstenite"]
+command = "cargo"
+dependencies = ["format"]
+
 [tasks.build-variants]
-dependencies = ["build", "build-gateway", "build-driver"]
+dependencies = ["build", "build-gateway", "build-driver", "build-bot"]
 
 [tasks.check]
 args = ["check", "--features", "full-doc"]

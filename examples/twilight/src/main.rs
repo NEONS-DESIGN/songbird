@@ -140,13 +140,13 @@ async fn handle_event(event: Event, state: Arc<StateRef>) {
         }
 
         match msg.content.splitn(2, ' ').next() {
-            Some("!join") => spawn(join(msg.0, Arc::clone(&state))),
-            Some("!leave") => spawn(leave(msg.0, Arc::clone(&state))),
-            Some("!pause") => spawn(pause(msg.0, Arc::clone(&state))),
-            Some("!play") => spawn(play(msg.0, Arc::clone(&state))),
-            Some("!seek") => spawn(seek(msg.0, Arc::clone(&state))),
-            Some("!stop") => spawn(stop(msg.0, Arc::clone(&state))),
-            Some("!volume") => spawn(volume(msg.0, Arc::clone(&state))),
+            Some("!join") => spawn(join(msg.message, Arc::clone(&state))),
+            Some("!leave") => spawn(leave(msg.message, Arc::clone(&state))),
+            Some("!pause") => spawn(pause(msg.message, Arc::clone(&state))),
+            Some("!play") => spawn(play(msg.message, Arc::clone(&state))),
+            Some("!seek") => spawn(seek(msg.message, Arc::clone(&state))),
+            Some("!stop") => spawn(stop(msg.message, Arc::clone(&state))),
+            Some("!volume") => spawn(volume(msg.message, Arc::clone(&state))),
             _ => return,
         }
     }
