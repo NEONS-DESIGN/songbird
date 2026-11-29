@@ -371,7 +371,10 @@ impl Read for AsyncAdapterStream {
                     // bytes (and send a message) per read. It can only be waiting on a full
                     // buffer, which every read drains, so it is woken once this or a later
                     // read frees enough space, or at the latest by the WouldBlock path below.
-                    if rb.vacant_len() >= rb.capacity().get() / WAKE_FREE_FRACTION {
+                    // Local patch: once the end is reached, it has nothing left to write.
+                    if !self.finalised.load(Ordering::Relaxed)
+                        && rb.vacant_len() >= rb.capacity().get() / WAKE_FREE_FRACTION
+                    {
                         self.notify_tx.notify_one();
                     }
                     // Local patch: track the reader position for relative seeks.
@@ -379,11 +382,13 @@ impl Read for AsyncAdapterStream {
                     return Ok(n);
                 },
                 Err(e) if e.kind() == IoErrorKind::WouldBlock => {
-                    // receive side must ABSOLUTELY be unblocked here.
-                    self.notify_tx.notify_one();
+                    // Local patch: at the end, the async half wrote everything before
+                    // `ReadZero` and waits for requests: waking it on every read is wasted.
                     if self.finalised.load(Ordering::Relaxed) {
                         return Ok(0);
                     }
+                    // receive side must ABSOLUTELY be unblocked here.
+                    self.notify_tx.notify_one();
                     self.bytes_known_present.store(false, Ordering::Relaxed);
                     self.check_dropped()?;
                 },
