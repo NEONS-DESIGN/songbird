@@ -25,10 +25,17 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt},
     sync::Notify,
 };
+use tracing::warn;
 
 // Local patch: how long a read on the sync half waits for the async half to produce
 // bytes before failing with `TimedOut`.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+// Local patch: how many times in a row the async half recreates a failing source.
+const MAX_RESUME_ATTEMPTS: u32 = 5;
+
+// Local patch: extra wait added before each further resume attempt.
+const RESUME_BACKOFF: Duration = Duration::from_millis(100);
 
 struct AsyncAdapterSink {
     bytes_in: HeapProd<u8>,
@@ -47,6 +54,8 @@ impl AsyncAdapterSink {
         let mut pause_buf_moves = false;
         let mut seek_res = None;
         let mut seen_bytes = 0;
+        // Local patch: consecutive failed reads which were followed by a resume.
+        let mut resume_attempts = 0;
 
         loop {
             // if read_region is empty, refill from src.
@@ -56,20 +65,44 @@ impl AsyncAdapterSink {
 
             if !pause_buf_moves {
                 if !hit_end && read_region.is_empty() {
-                    if let Ok(n) = self.stream.read(&mut inner_buf).await {
-                        read_region = 0..n;
-                        if n == 0 {
-                            drop(self.resp_tx.send_async(AdapterResponse::ReadZero).await);
-                            hit_end = true;
-                        }
-                        seen_bytes += n as u64;
-                    } else {
-                        match self.stream.try_resume(seen_bytes).await {
-                            Ok(s) => {
-                                self.stream = s;
-                            },
-                            Err(_e) => break,
-                        }
+                    match self.stream.read(&mut inner_buf).await {
+                        Ok(n) => {
+                            read_region = 0..n;
+                            if n == 0 {
+                                drop(self.resp_tx.send_async(AdapterResponse::ReadZero).await);
+                                hit_end = true;
+                            }
+                            seen_bytes += n as u64;
+                            resume_attempts = 0;
+                        },
+                        Err(read_err) => {
+                            // Local patch: a source which keeps failing after a resume was
+                            // retried forever, and the errors were dropped. Bound the
+                            // consecutive attempts, back off between them, and log why
+                            // the stream ended.
+                            if resume_attempts >= MAX_RESUME_ATTEMPTS {
+                                warn!(
+                                    "Async stream failed after {resume_attempts} resume attempts: {read_err}"
+                                );
+                                break;
+                            }
+                            if resume_attempts > 0 {
+                                tokio::time::sleep(RESUME_BACKOFF * resume_attempts).await;
+                            }
+                            resume_attempts += 1;
+
+                            match self.stream.try_resume(seen_bytes).await {
+                                Ok(s) => {
+                                    self.stream = s;
+                                },
+                                Err(e) => {
+                                    warn!(
+                                        "Async stream read failed ({read_err}) and could not be resumed: {e}"
+                                    );
+                                    break;
+                                },
+                            }
+                        },
                     }
                 }
 
@@ -592,6 +625,66 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    struct FailingSource(Arc<std::sync::atomic::AtomicU32>);
+
+    impl AsyncRead for FailingSource {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<IoResult<()>> {
+            std::task::Poll::Ready(Err(IoErrorKind::ConnectionReset.into()))
+        }
+    }
+
+    impl AsyncSeek for FailingSource {
+        fn start_seek(self: std::pin::Pin<&mut Self>, _position: SeekFrom) -> IoResult<()> {
+            Err(IoErrorKind::Unsupported.into())
+        }
+
+        fn poll_complete(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<IoResult<u64>> {
+            std::task::Poll::Ready(Err(IoErrorKind::Unsupported.into()))
+        }
+    }
+
+    #[async_trait]
+    impl AsyncMediaSource for FailingSource {
+        fn is_seekable(&self) -> bool {
+            false
+        }
+
+        async fn byte_len(&self) -> Option<u64> {
+            None
+        }
+
+        async fn try_resume(
+            &mut self,
+            _offset: u64,
+        ) -> Result<Box<dyn AsyncMediaSource>, AudioStreamError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(FailingSource(self.0.clone())))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ntest::timeout(10_000)]
+    async fn failing_source_stops_resuming() {
+        let resumes = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let source = Box::new(FailingSource(resumes.clone()));
+        let mut stream = AsyncAdapterStream::new(source, SMALL_RING);
+        tokio::task::spawn_blocking(move || {
+            let mut buf = [0u8; READ_LEN];
+            let err = stream.read(&mut buf).unwrap_err();
+            assert_eq!(err.kind(), IoErrorKind::UnexpectedEof);
+        })
+        .await
+        .unwrap();
+        assert_eq!(resumes.load(Ordering::Relaxed), MAX_RESUME_ATTEMPTS);
     }
 
     #[tokio::test(flavor = "multi_thread")]
