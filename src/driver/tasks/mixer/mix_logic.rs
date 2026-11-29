@@ -89,8 +89,11 @@ pub fn mix_symph_indiv(
                     // However, a frame that's bigger than the target buffer is an instant block.
                     let buf_size_fatal = buf.len() >= slot.len();
 
+                    // Local patch: a 20ms packet which does not fit is also a fatal violation.
+                    // Upstream sent every 20ms packet to `write_all` unchecked, which panicked
+                    // the mixer once the packet was larger than the slot.
                     if match sample_ct {
-                        Some(Ok(MONO_FRAME_SIZE)) => true,
+                        Some(Ok(MONO_FRAME_SIZE)) if !buf_size_fatal => true,
                         _ => !local_state.record_and_check_passthrough_strike_final(buf_size_fatal),
                     } {
                         slot.write_all(buf)
@@ -479,6 +482,78 @@ where
     }
 
     len
+}
+
+// Local patch: Opus passthrough of packets too large for the output slot.
+#[cfg(all(test, feature = "cached"))]
+mod passthrough_tests {
+    use super::*;
+    use crate::{
+        input::{
+            cached::Compressed,
+            codecs::{get_codec_registry, get_probe},
+            Input,
+            LiveInput,
+            RawAdapter,
+        },
+        test_utils,
+    };
+    use opus2::Bitrate;
+    use std::io::Cursor;
+    use symphonia::core::audio::layouts::CHANNEL_LAYOUT_STEREO;
+    use tokio::runtime::Runtime;
+
+    /// Smaller than any Opus packet of the test input.
+    const TINY_SLOT: usize = 2;
+
+    fn opus_input() -> Parsed {
+        let rt = Runtime::new().unwrap();
+        let floats = test_utils::make_sine(6 * STEREO_FRAME_SIZE, true);
+        let input: Input = RawAdapter::new(Cursor::new(floats), 48_000, 2).into();
+        let mut src = rt.block_on(async move {
+            Compressed::new(input, Bitrate::Bits(128_000))
+                .await
+                .expect("These parameters are well-defined.")
+        });
+        src.raw.load_all();
+
+        match Input::from(src) {
+            Input::Live(live, _) => match live.promote(get_codec_registry(), get_probe()) {
+                Ok(LiveInput::Parsed(p)) => p,
+                _ => panic!("test input failed to parse"),
+            },
+            Input::Lazy(_) => panic!("test input is not live"),
+        }
+    }
+
+    #[test]
+    fn oversized_20ms_packet_is_decoded_not_passed_through() {
+        let mut input = opus_input();
+        let mut state = DecodeState::default();
+        let mut mix = AudioBuffer::<f32>::new(
+            AudioSpec::new(SAMPLE_RATE_RAW as u32, CHANNEL_LAYOUT_STEREO),
+            MONO_FRAME_SIZE,
+        );
+        mix.render_silence(Some(MONO_FRAME_SIZE));
+        let mut scratch = AudioBuffer::<f32>::new(
+            AudioSpec::new(SAMPLE_RATE_RAW as u32, CHANNEL_LAYOUT_STEREO),
+            MONO_FRAME_SIZE,
+        );
+        let mut slot = [0u8; TINY_SLOT];
+
+        let (mix_type, status) = mix_symph_indiv(
+            &mut mix,
+            &mut scratch,
+            &mut input,
+            &mut state,
+            1.0,
+            Some(&mut slot[..]),
+        );
+
+        assert!(matches!(status, MixStatus::Live));
+        assert!(matches!(mix_type, MixType::MixedPcm(_)));
+        assert!(state.passthrough == Passthrough::Block);
+    }
 }
 
 // Local patch: resampling of inputs that used to panic the mixing thread.
