@@ -120,6 +120,25 @@ impl DecodeState {
         }
     }
 
+    /// Local patch: marks a frame sent by Opus passthrough. Returns whether passthrough
+    /// (re)started, in which case the decoder must be reset: it skipped these packets.
+    pub fn note_passthrough(&mut self) -> bool {
+        let started = self.passthrough == Passthrough::Inactive;
+        if self.passthrough != Passthrough::Block {
+            self.passthrough = Passthrough::Active;
+        }
+        started
+    }
+
+    /// Local patch: marks a frame mixed by decoding, which ends a passthrough period.
+    /// Upstream stayed `Active` for good, so a later passthrough period never reset the
+    /// decoder.
+    pub fn note_decoded(&mut self) {
+        if self.passthrough == Passthrough::Active {
+            self.passthrough = Passthrough::Inactive;
+        }
+    }
+
     pub fn record_and_check_passthrough_strike_final(&mut self, fatal: bool) -> bool {
         self.passthrough_violations = self.passthrough_violations.saturating_add(1);
         let blocked = fatal || self.passthrough_violations > OPUS_PASSTHROUGH_STRIKE_LIMIT;
@@ -154,4 +173,37 @@ pub enum Passthrough {
     Active,
     Inactive,
     Block,
+}
+
+// Local patch: passthrough state transitions.
+#[cfg(test)]
+mod passthrough_tests {
+    use super::*;
+
+    #[test]
+    fn every_passthrough_period_resets_the_decoder() {
+        let mut state = DecodeState::default();
+
+        assert!(state.note_passthrough());
+        assert!(!state.note_passthrough());
+
+        state.note_decoded();
+        assert!(state.passthrough == Passthrough::Inactive);
+
+        // A second passthrough period must reset the decoder again.
+        assert!(state.note_passthrough());
+    }
+
+    #[test]
+    fn blocked_passthrough_stays_blocked() {
+        let mut state = DecodeState {
+            passthrough: Passthrough::Block,
+            ..Default::default()
+        };
+
+        state.note_decoded();
+        assert!(state.passthrough == Passthrough::Block);
+        assert!(!state.note_passthrough());
+        assert!(state.passthrough == Passthrough::Block);
+    }
 }

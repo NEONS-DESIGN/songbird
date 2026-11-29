@@ -947,12 +947,15 @@ impl Mixer {
 
             let return_here = if let MixType::MixedPcm(pcm_len) = mix_type {
                 len = len.max(pcm_len);
+                // Local patch: leaving passthrough must return to Inactive, so the decoder
+                // is reset again on the next passthrough period instead of resuming later
+                // with the history of packets decoded before it.
+                mix_state.note_decoded();
                 false
             } else {
-                if mix_state.passthrough == Passthrough::Inactive {
+                if mix_state.note_passthrough() {
                     input.decoder.reset();
                 }
-                mix_state.passthrough = Passthrough::Active;
                 true
             };
 
