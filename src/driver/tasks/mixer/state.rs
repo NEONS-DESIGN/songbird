@@ -1,5 +1,10 @@
 use crate::{
-    constants::{OPUS_PASSTHROUGH_STRIKE_LIMIT, RESAMPLE_OUTPUT_FRAME_SIZE, SAMPLE_RATE_RAW},
+    constants::{
+        MAX_CONSECUTIVE_DECODE_ERRORS,
+        OPUS_PASSTHROUGH_STRIKE_LIMIT,
+        RESAMPLE_OUTPUT_FRAME_SIZE,
+        SAMPLE_RATE_RAW,
+    },
     driver::tasks::message::*,
     input::{Compose, Input, LiveInput, Metadata, Parsed},
     tracks::{ReadyState, SeekRequest},
@@ -108,11 +113,15 @@ pub struct DecodeState {
     pub resampler: Option<ResampleState>,
     pub passthrough: Passthrough,
     pub passthrough_violations: u8,
+    /// Local patch: packets in a row which failed to decode.
+    pub decode_errors: u32,
 }
 
 impl DecodeState {
     pub fn reset(&mut self) {
         self.inner_pos = 0;
+        // Local patch: a run of bad packets does not carry over a seek.
+        self.decode_errors = 0;
         // Local patch: clear the resampler's history instead of dropping it, so a seek does
         // not rerun FFT planning on the mixing thread.
         if let Some(rs) = self.resampler.as_mut() {
@@ -139,6 +148,25 @@ impl DecodeState {
         }
     }
 
+    /// Local patch: counts a packet which failed to decode with `DecodeError` (`why`).
+    /// Returns whether to skip it and go on, which is `false` once
+    /// `MAX_CONSECUTIVE_DECODE_ERRORS` packets in a row have failed.
+    ///
+    /// Upstream ended the track on the first such packet, though the decoder can go on with
+    /// the next one.
+    pub fn skip_decode_error(&mut self, why: &str) -> bool {
+        self.decode_errors = self.decode_errors.saturating_add(1);
+        if self.decode_errors == 1 {
+            warn!(error = why, "Skipping a packet which failed to decode");
+        }
+        self.decode_errors < MAX_CONSECUTIVE_DECODE_ERRORS
+    }
+
+    /// Local patch: marks a packet which decoded, ending a run of bad packets.
+    pub fn note_decode_ok(&mut self) {
+        self.decode_errors = 0;
+    }
+
     pub fn record_and_check_passthrough_strike_final(&mut self, fatal: bool) -> bool {
         self.passthrough_violations = self.passthrough_violations.saturating_add(1);
         let blocked = fatal || self.passthrough_violations > OPUS_PASSTHROUGH_STRIKE_LIMIT;
@@ -156,6 +184,7 @@ impl Default for DecodeState {
             resampler: None,
             passthrough: Passthrough::Inactive,
             passthrough_violations: 0,
+            decode_errors: 0,
         }
     }
 }
@@ -192,6 +221,21 @@ mod passthrough_tests {
 
         // A second passthrough period must reset the decoder again.
         assert!(state.note_passthrough());
+    }
+
+    // Local patch: bad packets are skipped until too many fail in a row.
+    #[test]
+    fn decode_errors_end_track_only_when_consecutive() {
+        let mut state = DecodeState::default();
+
+        for _ in 1..MAX_CONSECUTIVE_DECODE_ERRORS {
+            assert!(state.skip_decode_error("bad packet"));
+        }
+        state.note_decode_ok();
+        for _ in 1..MAX_CONSECUTIVE_DECODE_ERRORS {
+            assert!(state.skip_decode_error("bad packet"));
+        }
+        assert!(!state.skip_decode_error("bad packet"));
     }
 
     #[test]

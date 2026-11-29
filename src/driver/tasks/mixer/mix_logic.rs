@@ -104,13 +104,19 @@ pub fn mix_symph_indiv(
                 }
             }
 
-            input
-                .decoder
-                .decode(&pkt)
-                .map_err(|e| {
+            match input.decoder.decode(&pkt) {
+                Ok(decoded) => {
+                    local_state.note_decode_ok();
+                    Some(decoded)
+                },
+                // Local patch: skip a packet the decoder rejects, unless too many in a row do.
+                Err(SymphoniaError::DecodeError(why)) if local_state.skip_decode_error(why) =>
+                    continue,
+                Err(e) => {
                     track_status = e.into();
-                })
-                .ok()
+                    None
+                },
+            }
         } else {
             track_status = MixStatus::Ended;
             None
