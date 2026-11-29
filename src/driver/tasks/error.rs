@@ -116,7 +116,8 @@ pub enum DaveReinitError {
     Reinit,
     Reset,
     CreateKeyPackage,
-    Ws(WsError),
+    // Local patch: no `Ws` variant. The DAVE handling queues its replies, and the WS
+    // task reports send errors itself.
 }
 
 impl From<davey::errors::InitError> for DaveReinitError {
@@ -140,11 +141,5 @@ impl From<davey::errors::ResetError> for DaveReinitError {
 impl From<davey::errors::CreateKeyPackageError> for DaveReinitError {
     fn from(_e: davey::errors::CreateKeyPackageError) -> Self {
         Self::CreateKeyPackage
-    }
-}
-
-impl From<WsError> for DaveReinitError {
-    fn from(e: WsError) -> Self {
-        Self::Ws(e)
     }
 }
