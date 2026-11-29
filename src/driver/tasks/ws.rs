@@ -142,6 +142,16 @@ impl AuxNetwork {
                             self.ws_client = *data;
                             next_heartbeat = self.next_heartbeat();
                             self.dont_send = false;
+
+                            // Local patch: send the replies held while the old socket was dead.
+                            ws_error |= match self.flush_outbox().await {
+                                Err(e) => {
+                                    should_reconnect = ws_error_is_not_final(&e);
+                                    ws_reason = Some((&e).into());
+                                    true
+                                },
+                                _ => false,
+                            };
                         },
                         Ok(WsMessage::ReplaceInterconnect(i)) => {
                             *interconnect = i;
@@ -312,15 +322,41 @@ impl AuxNetwork {
     }
 
     /// Sends the replies queued by the DAVE handling.
+    ///
+    /// Local patch: while the socket is dead (`dont_send`), e.g. for events delivered
+    /// during a resume, replies are held until the new socket is installed instead
+    /// of being lost on the dead one. A reply that failed to send stays queued.
     async fn flush_outbox(&mut self) -> Result<(), WsError> {
-        for message in self.outbox.drain(..) {
-            match message {
-                Outgoing::Json(event) => self.ws_client.send_json(&event).await?,
-                Outgoing::Binary(event) => self.ws_client.send_binary(&event).await?,
+        if self.dont_send {
+            return Ok(());
+        }
+
+        let mut sent = 0;
+        let mut result = Ok(());
+
+        for message in &self.outbox {
+            let status = match message {
+                Outgoing::Json(event) => self.ws_client.send_json(event).await,
+                Outgoing::Binary(event) => self.ws_client.send_binary(event).await,
+            };
+
+            match status {
+                Ok(()) => sent += 1,
+                // Not a socket failure: retrying would never succeed.
+                Err(e @ (WsError::Json(_) | WsError::Binary(_))) => {
+                    warn!(error = ?e, "dropping a reply that could not be serialised");
+                    sent += 1;
+                },
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                },
             }
         }
 
-        Ok(())
+        self.outbox.drain(..sent);
+
+        result
     }
 }
 
