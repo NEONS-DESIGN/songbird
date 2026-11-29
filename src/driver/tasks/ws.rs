@@ -416,9 +416,16 @@ impl DaveState {
     ) -> Option<GatewayEvent> {
         match value {
             GatewayEvent::DavePrepareTransition(ev) => {
+                // Local patch: on failure we would keep the old key while others
+                // switch, so report it and start over instead of saying we are ready.
+                // Only a prepared transition is registered.
+                if !self.prepare_transition(ev.transition_id, ev.protocol_version) {
+                    self.reject_transition(ev.transition_id, outbox);
+                    return None;
+                }
+
                 self.pending_transitions
                     .insert(ev.transition_id, ev.protocol_version);
-                self.prepare_transition(ev.transition_id, ev.protocol_version);
 
                 if ev.transition_id == 0 {
                     // davey applies transition 0 while preparing it.
@@ -492,14 +499,7 @@ impl DaveState {
                     },
                     Some(Err(e)) => {
                         warn!("MLS commit errored: {e:?}");
-                        outbox.push(Outgoing::Json(GatewayEvent::from(
-                            DaveMlsInvalidCommitWelcome {
-                                transition_id: ev.transition_id,
-                            },
-                        )));
-                        if let Err(e) = self.reinit(outbox) {
-                            warn!(error = ?e, "failed to reinitialize DAVE session");
-                        }
+                        self.reject_transition(ev.transition_id, outbox);
                     },
                     None => {},
                 }
@@ -511,14 +511,7 @@ impl DaveState {
 
                 Some(Err(e)) => {
                     warn!("MLS welcome errored: {e:?}");
-                    outbox.push(Outgoing::Json(GatewayEvent::from(
-                        DaveMlsInvalidCommitWelcome {
-                            transition_id: ev.transition_id,
-                        },
-                    )));
-                    if let Err(e) = self.reinit(outbox) {
-                        warn!(error = ?e, "failed to reinitialize DAVE session");
-                    }
+                    self.reject_transition(ev.transition_id, outbox);
                 },
                 None => {},
             },
@@ -580,11 +573,29 @@ impl DaveState {
     ///
     /// The encryption key only changes once the transition is executed
     /// (immediately for transition ID 0).
-    fn prepare_transition(&mut self, transition_id: u16, protocol_version: u16) {
+    ///
+    /// Local patch: returns whether it succeeded (or there is no session to prepare).
+    fn prepare_transition(&mut self, transition_id: u16, protocol_version: u16) -> bool {
         if let Some(ref mut dave_session) = *self.write_session() {
             if let Err(e) = dave_session.prepare_transition(transition_id, protocol_version) {
                 warn!(error = ?e, "failed to prepare DAVE transition {transition_id}");
+                return false;
             }
+        }
+
+        true
+    }
+
+    /// Local patch: reports a commit, welcome or transition we could not apply
+    /// (opcode 31), so the voice gateway re-adds us, and starts over with a fresh
+    /// key package.
+    fn reject_transition(&mut self, transition_id: u16, outbox: &mut Vec<Outgoing>) {
+        outbox.push(Outgoing::Json(GatewayEvent::from(
+            DaveMlsInvalidCommitWelcome { transition_id },
+        )));
+
+        if let Err(e) = self.reinit(outbox) {
+            warn!(error = ?e, "failed to reinitialize DAVE session");
         }
     }
 
@@ -593,7 +604,11 @@ impl DaveState {
     fn prepare_joined_transition(&mut self, transition_id: u16, outbox: &mut Vec<Outgoing>) {
         let protocol_version = self.protocol_version.load(Ordering::Relaxed);
 
-        self.prepare_transition(transition_id, protocol_version);
+        // Local patch: never say we are ready for a transition we failed to prepare.
+        if !self.prepare_transition(transition_id, protocol_version) {
+            self.reject_transition(transition_id, outbox);
+            return;
+        }
 
         if transition_id != 0 {
             self.pending_transitions
