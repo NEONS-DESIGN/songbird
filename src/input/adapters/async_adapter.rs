@@ -272,6 +272,10 @@ impl AsyncAdapterStream {
     ///
     /// Pick a value longer than the source's own worst case for one read (including any
     /// retries), or tracks end early: the timed-out read ends the track.
+    ///
+    /// Seeks and length requests use the same limit. A timed-out seek fails with `TimedOut`
+    /// and leaves the stream unusable (the track then ends with the seek error), and a
+    /// timed-out length request gives no length.
     #[must_use]
     pub fn with_read_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.read_timeout = timeout;
@@ -279,12 +283,16 @@ impl AsyncAdapterStream {
     }
 
     fn handle_messages(&self, op: Operation) -> IoResult<Option<AdapterResponse>> {
+        // Local patch: a seek or length request waits no longer than a read may (if a read
+        // timeout is set). Upstream waited without a limit.
+        let deadline = match op {
+            Operation::Read { deadline, .. } => deadline,
+            Operation::Seek | Operation::Len =>
+                self.read_timeout.map(|timeout| Instant::now() + timeout),
+        };
+
         loop {
-            let msg = if let Operation::Read {
-                block: true,
-                deadline: Some(deadline),
-            } = op
-            {
+            let msg = if let (true, Some(deadline)) = (op.will_block(), deadline) {
                 // Local patch: reads run on the mixer thread, so a stalled source must not
                 // block it (and every other call on it) forever.
                 match self.resp_rx.recv_deadline(deadline) {
@@ -292,7 +300,7 @@ impl AsyncAdapterStream {
                     Err(RecvTimeoutError::Timeout) =>
                         return Err(IoError::new(
                             IoErrorKind::TimedOut,
-                            "Async half produced no bytes in time.",
+                            "Async half did not respond in time.",
                         )),
                     Err(RecvTimeoutError::Disconnected) => None,
                 }
@@ -738,6 +746,62 @@ mod tests {
         while !dropped.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    /// A seekable source whose seeks and length requests never complete.
+    struct StalledSeekSource(Cursor<Vec<u8>>);
+
+    impl AsyncRead for StalledSeekSource {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<IoResult<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncSeek for StalledSeekSource {
+        fn start_seek(self: std::pin::Pin<&mut Self>, _position: SeekFrom) -> IoResult<()> {
+            Ok(())
+        }
+
+        fn poll_complete(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<IoResult<u64>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[async_trait]
+    impl AsyncMediaSource for StalledSeekSource {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        async fn byte_len(&self) -> Option<u64> {
+            std::future::pending().await
+        }
+    }
+
+    // Local patch: with a read timeout, seeks and length requests are bounded too.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ntest::timeout(10_000)]
+    async fn stalled_seek_and_length_time_out() {
+        const TEST_READ_TIMEOUT: Duration = Duration::from_millis(200);
+
+        let source = StalledSeekSource(Cursor::new(pattern(SHORT_LEN)));
+        let mut stream = AsyncAdapterStream::new(Box::new(source), SMALL_RING)
+            .with_read_timeout(Some(TEST_READ_TIMEOUT));
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(stream.byte_len(), None);
+
+            let err = stream.seek(SeekFrom::Start(1)).unwrap_err();
+            assert_eq!(err.kind(), IoErrorKind::TimedOut);
+        })
+        .await
+        .unwrap();
     }
 
     struct FailingSource(Arc<std::sync::atomic::AtomicU32>);
