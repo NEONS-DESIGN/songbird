@@ -147,6 +147,20 @@ impl AuxNetwork {
                         },
                         _ => false,
                     };
+
+                    // Local patch: notice a DAVE session the mixer destroyed even when no
+                    // DAVE event arrives, as frames are withheld until it is replaced.
+                    if !ws_error && self.dave.recover_lost_session(&mut self.outbox) {
+                        ws_error = match self.flush_outbox().await {
+                            Err(e) => {
+                                should_reconnect = ws_error_is_not_final(&e);
+                                ws_reason = Some((&e).into());
+                                true
+                            },
+                            _ => false,
+                        };
+                    }
+
                     next_heartbeat = self.next_heartbeat();
                 }
                 inner_msg = self.rx.recv_async() => {
@@ -489,12 +503,10 @@ impl DaveState {
     ) -> Option<GatewayEvent> {
         // Local patch: a panic elsewhere may leave the session half-updated. Once it
         // has been destroyed, start over instead of acting on this event, and drop
-        // any reply that was based on the destroyed session.
-        if self.session.is_poisoned() {
-            drop(self.write_session());
-        }
-        if self.session_lost {
-            self.replace_lost_session(outbox);
+        // any reply that was based on the destroyed session. The first epoch starts
+        // over by itself.
+        let starts_over = matches!(&value, GatewayEvent::DavePrepareEpoch(ev) if ev.epoch == 1);
+        if !starts_over && self.recover_lost_session(outbox) {
             return None;
         }
 
@@ -626,6 +638,25 @@ impl DaveState {
         let (guard, lost) = write_dave_session(&self.session);
         self.session_lost |= lost;
         guard
+    }
+
+    /// Local patch: starts over if the session was destroyed, here or by the mixer
+    /// (which sets it to `None` and clears the poison). A missing session while the
+    /// protocol version is not 0 therefore counts as destroyed too. Returns whether
+    /// it started over.
+    pub(crate) fn recover_lost_session(&mut self, outbox: &mut Vec<Outgoing>) -> bool {
+        let missing = self.write_session().is_none();
+
+        if missing && self.protocol_version.load(Ordering::Relaxed) != 0 {
+            self.session_lost = true;
+        }
+
+        if !self.session_lost {
+            return false;
+        }
+
+        self.replace_lost_session(outbox);
+        true
     }
 
     /// Local patch: starts over after the session was destroyed, with a fresh one
@@ -1175,5 +1206,35 @@ mod tests {
                 DEFAULT_HEARTBEAT_INTERVAL
             );
         }
+    }
+
+    #[test]
+    #[ntest::timeout(10_000)]
+    fn session_dropped_elsewhere_is_replaced() {
+        // The mixer drops a poisoned session and clears the poison itself.
+        let mut state = dave_state(None, davey::DAVE_PROTOCOL_VERSION);
+        let mut outbox = Vec::new();
+
+        assert!(state.recover_lost_session(&mut outbox));
+
+        assert!(matches!(outbox.as_slice(), [m] if is_key_package(m)));
+        assert!(state.session.read().unwrap().is_some());
+        assert_eq!(current_version(&state), davey::DAVE_PROTOCOL_VERSION);
+
+        outbox.clear();
+        assert!(!state.recover_lost_session(&mut outbox));
+        assert!(outbox.is_empty());
+    }
+
+    #[test]
+    #[ntest::timeout(10_000)]
+    fn missing_session_without_dave_is_kept() {
+        let mut state = dave_state(None, 0);
+        let mut outbox = Vec::new();
+
+        assert!(!state.recover_lost_session(&mut outbox));
+
+        assert!(outbox.is_empty());
+        assert!(state.session.read().unwrap().is_none());
     }
 }
