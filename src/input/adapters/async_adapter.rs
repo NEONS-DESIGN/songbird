@@ -172,6 +172,9 @@ impl AsyncAdapterSink {
                         );
                     }
                     pause_buf_moves = false;
+                    // Local patch: the reader emptied the ring buffer before `SeekCleared`, so
+                    // write at once rather than waiting for a wake-up from its next read.
+                    blocked = false;
                 },
             }
         }
