@@ -1,6 +1,6 @@
 use crate::input::{AudioStream, Input, LiveInput};
 use std::{
-    io::{Read, Result as IoResult},
+    io::{Error as IoError, ErrorKind as IoErrorKind, Read, Result as IoResult},
     mem,
     process::Child,
 };
@@ -21,7 +21,15 @@ pub struct ChildContainer(pub Vec<Child>);
 impl Read for ChildContainer {
     fn read(&mut self, buffer: &mut [u8]) -> IoResult<usize> {
         match self.0.last_mut() {
-            Some(ref mut child) => child.stdout.as_mut().unwrap().read(buffer),
+            // Local patch: a child spawned without a piped stdout gives an error rather
+            // than a panic on the thread reading the audio.
+            Some(ref mut child) => match child.stdout.as_mut() {
+                Some(stdout) => stdout.read(buffer),
+                None => Err(IoError::new(
+                    IoErrorKind::NotConnected,
+                    "Last child process has no piped stdout.",
+                )),
+            },
             None => Ok(0),
         }
     }
@@ -88,11 +96,12 @@ fn cleanup_child_processes(mut children: Vec<Child>) {
     }
 }
 
-// Local patch: tests for the child process cleanup.
+// Local patch: tests for the child process cleanup and the missing stdout error.
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{
+        io::ErrorKind,
         process::{Command, Stdio},
         time::{Duration, Instant},
     };
@@ -130,5 +139,14 @@ mod tests {
         let start = Instant::now();
         drop(container);
         assert!(start.elapsed() < DROP_LIMIT);
+    }
+
+    #[test]
+    #[ntest::timeout(20_000)]
+    fn read_without_stdout_is_an_error() {
+        let mut container = ChildContainer::from(long_running(Stdio::null()));
+        let mut buf = [0u8; 16];
+        let err = container.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotConnected);
     }
 }
