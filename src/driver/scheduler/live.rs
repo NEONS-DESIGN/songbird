@@ -495,7 +495,9 @@ impl Live {
     fn add_task(&mut self, task: ParkedMixer, id: TaskId, activation_time: Instant) {
         let idx = self.ids.len();
 
-        let elapsed = task.park_time - activation_time;
+        // Local patch: the operands were reversed (`park_time - activation_time`), which
+        // saturates to zero, so the RTP timestamp never advanced over the time spent parked.
+        let elapsed = activation_time.saturating_duration_since(task.park_time);
 
         let samples_f64 = elapsed.as_secs_f64() * (SAMPLE_RATE_RAW as f64);
         let mod_samples = (samples_f64 as u64) as u32;
@@ -712,6 +714,30 @@ mod test {
         assert_eq!(rtp.get_sequence(), sentinel_val.into());
         assert_eq!(rtp.get_timestamp(), (sentinel_val as u32).into());
         assert_eq!(rtp.get_ssrc(), sentinel_val as u32);
+    }
+
+    // Local patch: the RTP timestamp of an unparked mixer advances by the time it was parked.
+    #[tokio::test]
+    async fn unpark_advances_rtp_timestamp_by_parked_time() {
+        let parked_for = Duration::from_secs(1);
+        let mut sched = MockScheduler::new(None);
+        let (mixer, _listeners) = Mixer::test_with_float(1, Handle::current(), false);
+
+        let activation_time = Instant::now();
+        let parked = ParkedMixer {
+            mixer: Box::new(mixer),
+            ssrc: 1,
+            rtp_sequence: 0,
+            rtp_timestamp: 0,
+            park_time: activation_time - parked_for,
+            last_cost: None,
+            cull_handle: None,
+        };
+        sched.core.add_task(parked, TaskId::new(), activation_time);
+
+        let rtp = RtpPacket::new(&sched.core.packets[0][..]).unwrap();
+        let expected = (parked_for.as_secs_f64() * SAMPLE_RATE_RAW as f64) as u32;
+        assert_eq!(rtp.get_timestamp(), expected.into());
     }
 
     #[tokio::test]
