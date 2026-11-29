@@ -39,7 +39,7 @@ rand = { optional = true, version = "0.10" }
 reqwest = { default-features = false, features = [
     "stream",
 ], optional = true, version = "0.13" }
-ringbuf = { optional = true, version = "0.5" }
+ringbuf = { optional = true, version = "0.6" }
 rubato = { optional = true, version = "5" }
 rusty_pool = { optional = true, version = "1.0.0" }
 serde = { version = "1", features = ["derive"] }
