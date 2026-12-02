@@ -1,12 +1,13 @@
 use super::message::*;
 use crate::{
-    events::{EventStore, GlobalEvents, TrackEvent},
-    tracks::{ReadyState, TrackHandle, TrackState},
+    events::{EventContext, EventStore, GlobalEvents, TrackEvent},
+    tracks::{PlayMode, ReadyState, TrackHandle, TrackState},
 };
-use flume::Receiver;
-use std::{sync::Arc, time::Duration};
+use flume::{Receiver, WeakSender};
+use futures::FutureExt;
+use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 use tokio::{sync::Mutex as AsyncMutex, time::timeout};
-use tracing::{debug, error, info, instrument, trace};
+use tracing::{debug, error, info, instrument, trace, warn};
 use uuid::Uuid;
 
 /// Local patch: how long a (re)started event task waits for the shared global handlers.
@@ -25,55 +26,312 @@ pub(crate) struct EventTaskState {
     handles: Vec<TrackHandle>,
 }
 
+/// Local patch: a track the event task knew, set aside until the mixer resends its track list.
+struct Orphan {
+    store: EventStore,
+    /// The state the event task last knew.
+    state: TrackState,
+    handle: TrackHandle,
+}
+
+/// Local patch: what the event task keeps while its track list is out of step with the mixer's.
+///
+/// The track list is out of step after a panic while handling a message (a desynchronised
+/// track index) and in a task restarted after the previous one died, as messages were lost
+/// meanwhile. Until the mixer resends its whole list (`EventMessage::Resync`), messages naming a
+/// track by index are dropped, and tracks added meanwhile are set aside with the known ones.
+/// The resent list then gives each track its handlers back, fires the state changes it
+/// missed, and fires the end of tracks which ended meanwhile.
+#[derive(Default)]
+struct Recovery {
+    /// Whether the track list is out of step with the mixer's.
+    resyncing: bool,
+    orphans: Vec<Orphan>,
+    /// Track events which were waiting for a tick, by track.
+    pending: Vec<(Uuid, TrackEvent)>,
+}
+
+impl Recovery {
+    /// Sets the track list aside, with the track events waiting for a tick.
+    fn take_tracks(&mut self, task: &mut EventTaskState) {
+        for (event, indices) in &mut task.global.awaiting_tick {
+            for index in indices.drain(..) {
+                if let Some(handle) = task.handles.get(index) {
+                    self.pending.push((handle.uuid(), *event));
+                }
+            }
+        }
+
+        // The three lists are always changed together, so they have the same length.
+        let tracks = task
+            .events
+            .drain(..)
+            .zip(task.states.drain(..))
+            .zip(task.handles.drain(..));
+        for ((store, state), handle) in tracks {
+            self.orphans.push(Orphan {
+                store,
+                state,
+                handle,
+            });
+        }
+    }
+
+    fn take_orphan(&mut self, id: Uuid) -> Option<Orphan> {
+        let at = self
+            .orphans
+            .iter()
+            .position(|orphan| orphan.handle.uuid() == id)?;
+        Some(self.orphans.swap_remove(at))
+    }
+
+    fn take_pending(&mut self, id: Uuid) -> Vec<TrackEvent> {
+        let mut taken = vec![];
+        self.pending.retain(|(track, event)| {
+            let matches = *track == id;
+            if matches {
+                taken.push(*event);
+            }
+            !matches
+        });
+        taken
+    }
+
+    fn clear(&mut self) {
+        self.orphans.clear();
+        self.pending.clear();
+    }
+
+    /// Rebuilds the track list from the mixer's (`EventMessage::Resync`).
+    async fn resync(
+        &mut self,
+        task: &mut EventTaskState,
+        tracks: Vec<(EventStore, TrackState, TrackHandle)>,
+        ended: Vec<EndedTrack>,
+    ) {
+        // The resent list replaces the current one, whether or not it was out of step.
+        self.take_tracks(task);
+
+        for (store, state, handle) in tracks {
+            let id = handle.uuid();
+            // The handlers the task already had, else those which never reached it.
+            let (store, known) = match self.take_orphan(id) {
+                Some(orphan) => (orphan.store, Some(orphan.state)),
+                None => (store, None),
+            };
+            let mut state = state;
+            // The end of a track which has ended but not been removed yet is fired when the
+            // mixer removes it, as normal: a done track would also be dropped by the next
+            // tick, out of step with the mixer.
+            if state.playing.is_done() {
+                state.playing = known
+                    .as_ref()
+                    .map(|known| known.playing.clone())
+                    .filter(|playing| !playing.is_done())
+                    .unwrap_or(PlayMode::Play);
+            }
+            let missed = missed_events(known.as_ref(), &state, self.take_pending(id));
+
+            let index = task.events.len();
+            task.events.push(store);
+            task.states.push(state);
+            task.handles.push(handle);
+            for event in missed {
+                task.global.fire_track_event(event, index);
+            }
+        }
+
+        for ended in ended {
+            let id = ended.handle.uuid();
+            // A track whose end already fired is no longer known, and has no handlers here.
+            let store = self
+                .take_orphan(id)
+                .map(|orphan| orphan.store)
+                .or(ended.store);
+            self.take_pending(id);
+            if let Some(mut store) = store {
+                info!("Firing the end of a track which ended while events were lost.");
+                fire_now(
+                    &mut task.global,
+                    &mut store,
+                    &ended.state,
+                    &ended.handle,
+                    &end_events(&ended.state.playing),
+                )
+                .await;
+            }
+        }
+
+        // Tracks the mixer no longer has, without a record of their end (e.g. replaced).
+        for mut orphan in std::mem::take(&mut self.orphans) {
+            if orphan.state.playing.is_done() {
+                fire_now(
+                    &mut task.global,
+                    &mut orphan.store,
+                    &orphan.state,
+                    &orphan.handle,
+                    &end_events(&orphan.state.playing),
+                )
+                .await;
+            } else {
+                debug!("Dropping the handlers of a track the mixer no longer has.");
+            }
+        }
+
+        self.clear();
+        self.resyncing = false;
+    }
+}
+
+/// Local patch: the events of a mode, as the event task fires them on a change of mode.
+fn end_events(playing: &PlayMode) -> Vec<TrackEvent> {
+    let mut events = vec![playing.as_track_event()];
+    events.extend(playing.also_fired_track_events().unwrap_or_default());
+    events
+}
+
+/// Local patch: the track events a recovering event task missed for one track.
+///
+/// These are the events which were waiting for a tick, and the changes of readiness and
+/// mode between the state the task knew and the mixer's (as `ChangeState` fires them).
+/// Each event is listed once.
+fn missed_events(
+    known: Option<&TrackState>,
+    state: &TrackState,
+    pending: Vec<TrackEvent>,
+) -> Vec<TrackEvent> {
+    let mut missed = pending;
+    if let Some(known) = known {
+        if known.ready != state.ready {
+            match state.ready {
+                ReadyState::Playable => missed.push(TrackEvent::Playable),
+                ReadyState::Preparing => missed.push(TrackEvent::Preparing),
+                ReadyState::Uninitialised => {},
+            }
+        }
+        if known.playing != state.playing {
+            missed.extend(end_events(&state.playing));
+        }
+    }
+
+    let mut unique = Vec::with_capacity(missed.len());
+    for event in missed {
+        if !unique.contains(&event) {
+            unique.push(event);
+        }
+    }
+    unique
+}
+
+/// Local patch: fires track events for a track outside the track list, at once.
+async fn fire_now(
+    global: &mut GlobalEvents,
+    store: &mut EventStore,
+    state: &TrackState,
+    handle: &TrackHandle,
+    events: &[TrackEvent],
+) {
+    for event in events {
+        let untimed = (*event).into();
+        store
+            .process_untimed(
+                state.position,
+                untimed,
+                EventContext::Track(&[(state, handle)]),
+            )
+            .await;
+        global
+            .store
+            .process_untimed(
+                global.time,
+                untimed,
+                EventContext::Track(&[(state, handle)]),
+            )
+            .await;
+    }
+}
+
 /// Local patch: the task's state is shared with the `Interconnect`, so a task restarted
 /// after this one died keeps the global and per-track handlers. The lock is taken once for
 /// the task's lifetime (no per-message cost); a dead task releases it, including when it
 /// panicked.
-#[instrument(skip(evt_rx, shared))]
+///
+/// A panic while handling a message (e.g. a track index out of step with the mixer) no
+/// longer ends the task, which would lose the messages queued for it: the task asks the
+/// mixer (`mixer`) to resend its track list, and goes on. A task restarted after the
+/// previous one died (`restarted`) waits for the list too, which the mixer sends once it
+/// learns of the new task.
+#[instrument(skip(evt_rx, shared, mixer))]
 pub(crate) async fn runner(
     evt_rx: Receiver<EventMessage>,
     shared: Arc<AsyncMutex<EventTaskState>>,
+    mixer: WeakSender<MixerMessage>,
+    restarted: bool,
 ) {
     let mut guard = timeout(GLOBAL_EVENTS_LOCK_TIMEOUT, shared.lock_owned())
         .await
         .ok();
     let mut local = EventTaskState::default();
-    let EventTaskState {
-        global,
-        events,
-        states,
-        handles,
-    } = if let Some(guard) = guard.as_deref_mut() {
+    let task = if let Some(guard) = guard.as_deref_mut() {
         guard
     } else {
         error!("Global event handlers are held by a stuck event task; starting without them.");
         &mut local
     };
-    // Track indices from a previous task refer to its own track list, which is rebuilt.
-    global.awaiting_tick.clear();
-    // Local patch: the mixer rebuilds the track list by re-adding each of its tracks with an
-    // empty store. Keep the previous task's per-track handlers, to give them back as each
-    // track is re-added (upstream dropped them, so e.g. `TrackEvent::End` never fired again).
-    let mut inherited: Vec<(Uuid, EventStore)> = handles
-        .drain(..)
-        .map(|handle| handle.uuid())
-        .zip(events.drain(..))
-        .collect();
-    states.clear();
 
+    let mut recovery = Recovery::default();
+    if restarted {
+        // Track indices from a previous task refer to its own track list, which is rebuilt.
+        recovery.take_tracks(task);
+        recovery.resyncing = true;
+    }
+
+    loop {
+        let served = AssertUnwindSafe(serve(&evt_rx, task, &mut recovery))
+            .catch_unwind()
+            .await;
+        if served.is_ok() {
+            break;
+        }
+
+        error!("Event task panicked; asking the mixer for its track list.");
+        recovery.take_tracks(task);
+        recovery.resyncing = true;
+        let asked = mixer
+            .upgrade()
+            .is_some_and(|mixer| mixer.send(MixerMessage::ResyncEvents).is_ok());
+        if !asked {
+            warn!("The mixer is gone; track events stay unavailable.");
+        }
+    }
+
+    trace!("Event thread exited.");
+}
+
+/// Handles messages until the channel closes or the task is poisoned.
+async fn serve(
+    evt_rx: &Receiver<EventMessage>,
+    task: &mut EventTaskState,
+    recovery: &mut Recovery,
+) {
     while let Ok(msg) = evt_rx.recv_async().await {
         match msg {
             EventMessage::AddGlobalEvent(data) => {
                 info!("Global event added.");
-                global.add_event(data);
+                task.global.add_event(data);
+            },
+            EventMessage::AddTrackEvent(i, _) if recovery.resyncing => {
+                warn!("Dropping an event for track {} while resynchronising.", i);
             },
             EventMessage::AddTrackEvent(i, data) => {
                 info!("Adding event to track {}.", i);
 
-                let event_store = events
+                let event_store = task
+                    .events
                     .get_mut(i)
                     .expect("Event thread was given an illegal store index for AddTrackEvent.");
-                let state = states
+                let state = task
+                    .states
                     .get_mut(i)
                     .expect("Event thread was given an illegal state index for AddTrackEvent.");
 
@@ -87,30 +345,41 @@ pub(crate) async fn runner(
 
                 trace!("Firing core event {:?}.", evt);
 
-                global.fire_core_event(evt, ctx).await;
+                task.global.fire_core_event(evt, ctx).await;
             },
             EventMessage::RemoveGlobalEvents => {
-                global.remove_handlers();
+                task.global.remove_handlers();
             },
-            EventMessage::AddTrack(mut store, state, handle) => {
-                // Local patch: a track re-added after a restart gets its handlers back.
-                if let Some(at) = inherited.iter().position(|(id, _)| *id == handle.uuid()) {
-                    store = inherited.swap_remove(at).1;
-                }
-                events.push(store);
-                states.push(state);
-                handles.push(handle);
+            EventMessage::AddTrack(store, state, handle) if recovery.resyncing => {
+                // Local patch: set aside until the mixer resends its track list, which has it.
+                recovery.orphans.push(Orphan {
+                    store,
+                    state,
+                    handle,
+                });
+            },
+            EventMessage::AddTrack(store, state, handle) => {
+                task.events.push(store);
+                task.states.push(state);
+                task.handles.push(handle);
 
-                info!("Event state for track {} added", events.len());
+                info!("Event state for track {} added", task.events.len());
+            },
+            EventMessage::ChangeState(i, change) if recovery.resyncing => {
+                debug!(
+                    "Dropping a state change for track {} while resynchronising: {:?}",
+                    i, change
+                );
             },
             EventMessage::ChangeState(i, change) => {
-                let max_states = states.len();
+                let max_states = task.states.len();
                 debug!(
                     "Changing state for track {} of {}: {:?}",
                     i, max_states, change
                 );
 
-                let state = states
+                let state = task
+                    .states
                     .get_mut(i)
                     .expect("Event thread was given an illegal state index for ChangeState.");
 
@@ -118,10 +387,11 @@ pub(crate) async fn runner(
                     TrackStateChange::Mode(mut mode) => {
                         std::mem::swap(&mut state.playing, &mut mode);
                         if state.playing != mode {
-                            global.fire_track_event(state.playing.as_track_event(), i);
+                            task.global
+                                .fire_track_event(state.playing.as_track_event(), i);
                             if let Some(other_evts) = state.playing.also_fired_track_events() {
                                 for evt in other_evts {
-                                    global.fire_track_event(evt, i);
+                                    task.global.fire_track_event(evt, i);
                                 }
                             }
                         }
@@ -136,7 +406,7 @@ pub(crate) async fn runner(
                     TrackStateChange::Loops(loops, user_set) => {
                         state.loops = loops;
                         if !user_set {
-                            global.fire_track_event(TrackEvent::Loop, i);
+                            task.global.fire_track_event(TrackEvent::Loop, i);
                         }
                     },
                     TrackStateChange::Total(new) => {
@@ -148,10 +418,10 @@ pub(crate) async fn runner(
 
                         match ready_state {
                             ReadyState::Playable => {
-                                global.fire_track_event(TrackEvent::Playable, i);
+                                task.global.fire_track_event(TrackEvent::Playable, i);
                             },
                             ReadyState::Preparing => {
-                                global.fire_track_event(TrackEvent::Preparing, i);
+                                task.global.fire_track_event(TrackEvent::Preparing, i);
                             },
                             ReadyState::Uninitialised => {},
                         }
@@ -161,23 +431,39 @@ pub(crate) async fn runner(
             EventMessage::RemoveAllTracks => {
                 info!("Event state for all tracks removed.");
 
-                inherited.clear();
-                events.clear();
-                states.clear();
-                handles.clear();
+                recovery.clear();
+                task.events.clear();
+                task.states.clear();
+                task.handles.clear();
+            },
+            EventMessage::Resync(tracks, ended) => {
+                info!(
+                    "Event state rebuilt from the mixer's {} tracks.",
+                    tracks.len()
+                );
+
+                recovery.resync(task, tracks, ended).await;
             },
             EventMessage::Tick => {
                 // NOTE: this should fire saved up blocks of state change evts.
-                global.tick(events, states, handles).await;
+                // While resynchronising the track list is empty, so this only drives the
+                // global timed events.
+                task.global
+                    .tick(&mut task.events, &mut task.states, &mut task.handles)
+                    .await;
 
                 let mut i = 0;
-                while i < states.len() {
-                    if states[i].playing.is_done() {
-                        info!("Event state for track {} of {} removed.", i, events.len());
+                while i < task.states.len() {
+                    if task.states[i].playing.is_done() {
+                        info!(
+                            "Event state for track {} of {} removed.",
+                            i,
+                            task.events.len()
+                        );
 
-                        events.swap_remove(i);
-                        states.swap_remove(i);
-                        handles.swap_remove(i);
+                        task.events.swap_remove(i);
+                        task.states.swap_remove(i);
+                        task.handles.swap_remove(i);
                     } else {
                         i += 1;
                     }
@@ -186,8 +472,6 @@ pub(crate) async fn runner(
             EventMessage::Poison => break,
         }
     }
-
-    trace!("Event thread exited.");
 }
 
 // Local patch: global and per-track handlers survive a restart of the event task.
@@ -200,6 +484,7 @@ mod tests {
         tracks::PlayMode,
     };
     use async_trait::async_trait;
+    use flume::Sender;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Counter(Arc<AtomicUsize>);
@@ -225,7 +510,8 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
 
         let (tx, rx) = flume::unbounded();
-        let first = tokio::spawn(runner(rx, global.clone()));
+        let (_mixer, weak, _mixer_rx) = mixer();
+        let first = tokio::spawn(runner(rx, global.clone(), weak.clone(), false));
         tx.send(EventMessage::AddGlobalEvent(EventData::new(
             Event::Core(CoreEvent::ClientDisconnect),
             Counter(calls.clone()),
@@ -238,48 +524,115 @@ mod tests {
 
         // A new task on the same shared store, as `restart_volatile_internals` does.
         let (tx, rx) = flume::unbounded();
-        let second = tokio::spawn(runner(rx, global));
+        let second = tokio::spawn(runner(rx, global, weak, true));
         tx.send(client_disconnect()).unwrap();
         tx.send(EventMessage::Poison).unwrap();
         second.await.unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
-    // Local patch: per-track handlers survive the event task dying. The mixer re-adds its
+    fn mixer() -> (
+        Sender<MixerMessage>,
+        WeakSender<MixerMessage>,
+        Receiver<MixerMessage>,
+    ) {
+        let (tx, rx) = flume::unbounded();
+        let weak = tx.downgrade();
+        (tx, weak, rx)
+    }
+
+    fn counted_end(calls: &Arc<AtomicUsize>) -> EventStore {
+        let mut store = EventStore::new_local();
+        store.add_event(
+            EventData::new(Event::Track(TrackEvent::End), Counter(calls.clone())),
+            Duration::ZERO,
+        );
+        store
+    }
+
+    fn new_handle() -> TrackHandle {
+        let (cmd_tx, _cmd_rx) = flume::unbounded();
+        TrackHandle::new(cmd_tx, Uuid::new_v4(), Arc::new(()))
+    }
+
+    fn playing() -> TrackState {
+        TrackState {
+            playing: PlayMode::Play,
+            ..TrackState::default()
+        }
+    }
+
+    // Local patch: a panic (here, a desynchronised track index) does not end the task. It
+    // asks the mixer for its track list, and the track keeps its handlers.
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn panicked_task_asks_for_tracks_and_keeps_track_handlers() {
+        let shared = Arc::<AsyncMutex<EventTaskState>>::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handle = new_handle();
+        let (_mixer, weak, mixer_rx) = mixer();
+
+        let (tx, rx) = flume::unbounded();
+        let task = tokio::spawn(runner(rx, shared, weak, false));
+        tx.send(EventMessage::AddTrack(
+            counted_end(&calls),
+            playing(),
+            handle.clone(),
+        ))
+        .unwrap();
+        tx.send(EventMessage::ChangeState(1, TrackStateChange::Volume(1.0)))
+            .unwrap();
+        assert!(matches!(
+            mixer_rx.recv_async().await,
+            Ok(MixerMessage::ResyncEvents)
+        ));
+
+        // Dropped while the list is out of step.
+        tx.send(EventMessage::ChangeState(0, TrackStateChange::Volume(1.0)))
+            .unwrap();
+        tx.send(EventMessage::Resync(
+            vec![(EventStore::default(), playing(), handle)],
+            vec![],
+        ))
+        .unwrap();
+        tx.send(EventMessage::ChangeState(
+            0,
+            TrackStateChange::Mode(PlayMode::End),
+        ))
+        .unwrap();
+        tx.send(EventMessage::Tick).unwrap();
+        tx.send(EventMessage::Poison).unwrap();
+        task.await.unwrap();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    // Local patch: per-track handlers survive the event task dying. The mixer resends its
     // tracks with empty stores after a restart, so they come from the previous task.
     #[tokio::test]
     #[ntest::timeout(10_000)]
     async fn restarted_task_keeps_track_handlers() {
         let shared = Arc::<AsyncMutex<EventTaskState>>::default();
         let calls = Arc::new(AtomicUsize::new(0));
-        let (cmd_tx, _cmd_rx) = flume::unbounded();
-        let handle = TrackHandle::new(cmd_tx, Uuid::new_v4(), Arc::new(()));
-
-        let mut store = EventStore::new_local();
-        store.add_event(
-            EventData::new(Event::Track(TrackEvent::End), Counter(calls.clone())),
-            Duration::ZERO,
-        );
+        let handle = new_handle();
+        let (_mixer, weak, _mixer_rx) = mixer();
 
         let (tx, rx) = flume::unbounded();
-        let first = tokio::spawn(runner(rx, shared.clone()));
+        let first = tokio::spawn(runner(rx, shared.clone(), weak.clone(), false));
         tx.send(EventMessage::AddTrack(
-            store,
-            TrackState::default(),
+            counted_end(&calls),
+            playing(),
             handle.clone(),
         ))
         .unwrap();
-        // An index the task does not know panics it, as a desynchronised track list would.
-        tx.send(EventMessage::ChangeState(1, TrackStateChange::Volume(1.0)))
-            .unwrap();
-        assert!(first.await.is_err());
+        tx.send(EventMessage::Poison).unwrap();
+        first.await.unwrap();
 
         let (tx, rx) = flume::unbounded();
-        let second = tokio::spawn(runner(rx, shared));
-        tx.send(EventMessage::AddTrack(
-            EventStore::default(),
-            TrackState::default(),
-            handle,
+        let second = tokio::spawn(runner(rx, shared, weak, true));
+        tx.send(EventMessage::Resync(
+            vec![(EventStore::default(), playing(), handle)],
+            vec![],
         ))
         .unwrap();
         tx.send(EventMessage::ChangeState(
@@ -292,6 +645,67 @@ mod tests {
         second.await.unwrap();
 
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    // Local patch: a track which ended while the event task was restarting (its change of
+    // mode was lost) fires its end from the mixer's record, once.
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn track_ended_during_restart_fires_end_once() {
+        let shared = Arc::<AsyncMutex<EventTaskState>>::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handle = new_handle();
+        let (_mixer, weak, _mixer_rx) = mixer();
+        let ended = || EndedTrack {
+            handle: handle.clone(),
+            state: TrackState {
+                playing: PlayMode::Stop,
+                ..TrackState::default()
+            },
+            store: None,
+        };
+
+        let (tx, rx) = flume::unbounded();
+        let first = tokio::spawn(runner(rx, shared.clone(), weak.clone(), false));
+        tx.send(EventMessage::AddTrack(
+            counted_end(&calls),
+            playing(),
+            handle.clone(),
+        ))
+        .unwrap();
+        tx.send(EventMessage::Poison).unwrap();
+        first.await.unwrap();
+
+        let (tx, rx) = flume::unbounded();
+        let second = tokio::spawn(runner(rx, shared, weak, true));
+        tx.send(EventMessage::Resync(vec![], vec![ended()]))
+            .unwrap();
+        // A later list still remembers the track: its end is not fired again.
+        tx.send(EventMessage::Resync(vec![], vec![ended()]))
+            .unwrap();
+        tx.send(EventMessage::Poison).unwrap();
+        second.await.unwrap();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    // Local patch: a resent list fires the changes the task missed, once each.
+    #[test]
+    fn missed_events_lists_each_change_once() {
+        let known = TrackState {
+            playing: PlayMode::Pause,
+            ..TrackState::default()
+        };
+        let state = TrackState {
+            playing: PlayMode::Play,
+            ready: ReadyState::Playable,
+            ..TrackState::default()
+        };
+
+        let missed = missed_events(Some(&known), &state, vec![TrackEvent::Playable]);
+        assert_eq!(missed, vec![TrackEvent::Playable, TrackEvent::Play]);
+        assert!(missed_events(Some(&state), &state, vec![]).is_empty());
+        assert!(missed_events(None, &state, vec![]).is_empty());
     }
 
     async fn wait_for_calls(calls: &AtomicUsize, expected: usize) {

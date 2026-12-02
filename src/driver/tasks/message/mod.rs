@@ -63,9 +63,10 @@ impl Interconnect {
         self.events = evt_tx;
 
         let global_events = self.global_events.clone();
+        let mixer = self.mixer.downgrade();
         spawn(async move {
             trace!("Event processor restarted.");
-            super::events::runner(evt_rx, global_events).await;
+            super::events::runner(evt_rx, global_events, mixer, true).await;
             trace!("Event processor finished.");
         });
 

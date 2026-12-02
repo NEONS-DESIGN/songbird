@@ -38,6 +38,9 @@ pub enum MixerMessage {
     DropConn,
 
     ReplaceInterconnect(Interconnect),
+    // Local patch: sent by the event task after a panic, so that the mixer resends its
+    // track list (`EventMessage::Resync`).
+    ResyncEvents,
     RebuildEncoder,
 
     Poison,

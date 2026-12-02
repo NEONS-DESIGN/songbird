@@ -35,6 +35,7 @@ use opus2::{Application as CodingMode, Bitrate, Encoder as OpusEncoder, SoftClip
 use rand::random;
 use rubato::Resampler;
 use std::{
+    collections::VecDeque,
     fmt::Debug,
     io::Write,
     result::Result as StdResult,
@@ -54,6 +55,11 @@ use uuid::Uuid;
 use crate::driver::test_config::{OutputMessage, OutputMode};
 #[cfg(test)]
 use discortp::Packet as _;
+
+/// Local patch: how many ended tracks the mixer remembers for a recovering event task.
+/// Only tracks which ended while the event task's track list was out of step are fired
+/// from these, which takes far fewer than this between two resynchronisations.
+const ENDED_TRACKS_KEPT: usize = 16;
 
 pub struct Mixer {
     pub bitrate: Bitrate,
@@ -89,6 +95,9 @@ pub struct Mixer {
     /// Local patch: handlers of tracks added while the event task was dead, by track, for
     /// `rebuild_tracks` to hand to the restarted task.
     unsent_track_events: Vec<(Uuid, EventStore)>,
+    // Local patch: the last tracks removed once they ended, for an event task whose track
+    // list was out of step when they ended (`EventMessage::Resync`).
+    ended_tracks: VecDeque<EndedTrack>,
 
     #[cfg(test)]
     pub remaining_loops: Option<u64>,
@@ -197,6 +206,7 @@ impl Mixer {
             dave_buffer: Vec::with_capacity(VOICE_PACKET_MAX),
             dave_encrypt_failures: 0,
             unsent_track_events: Vec::new(),
+            ended_tracks: VecDeque::with_capacity(ENDED_TRACKS_KEPT),
 
             #[cfg(test)]
             remaining_loops: None,
@@ -321,6 +331,10 @@ impl Mixer {
 
                 self.rebuild_tracks()
             },
+            // Local patch: the event task recovered from a panic. While events are prevented
+            // a new event task is on its way, and the list goes to it instead.
+            MixerMessage::ResyncEvents if self.prevent_events => Ok(()),
+            MixerMessage::ResyncEvents => self.rebuild_tracks(),
             MixerMessage::SetConfig(new_config) => {
                 if new_config.mix_mode != self.config.mix_mode {
                     self.soft_clip = SoftClip::new(new_config.mix_mode.to_opus());
@@ -448,8 +462,13 @@ impl Mixer {
     }
 
     // rebuilds the event thread's view of each track, in event of a full rebuild.
+    //
+    // Local patch: the whole list goes in one message (`EventMessage::Resync`), with the
+    // tracks which ended lately, so that the event task can fire the changes and the ends
+    // it missed while its list was out of step.
     #[inline]
     fn rebuild_tracks(&mut self) -> Result<()> {
+        let mut tracks = Vec::with_capacity(self.tracks.len());
         for (track, handle) in self.tracks.iter().zip(self.track_handles.iter()) {
             // Local patch: hand over the handlers of a track added while the event task was
             // dead. The handlers of tracks it already had are kept by the event task itself.
@@ -459,23 +478,64 @@ impl Mixer {
                 .position(|(id, _)| *id == handle.uuid())
                 .map(|at| self.unsent_track_events.swap_remove(at).1)
                 .unwrap_or_default();
-            let state = track.state();
-            let handle = handle.clone();
-
-            let sent = self
-                .interconnect
-                .events
-                .send(EventMessage::AddTrack(evts, state, handle));
-            if let Err(SendError(EventMessage::AddTrack(evts, _, handle))) = sent {
-                self.unsent_track_events.push((handle.uuid(), evts));
-                return Err(Error::InterconnectFailure(Recipient::Event));
-            }
+            tracks.push((evts, track.state(), handle.clone()));
         }
 
-        // Local patch: what is left belongs to tracks which have since been removed.
-        self.unsent_track_events.clear();
+        // Local patch: what is left belongs to tracks which have since been removed: their
+        // handlers go with their end, if it is remembered.
+        for (id, evts) in self.unsent_track_events.drain(..) {
+            if let Some(ended) = self.ended_tracks.iter_mut().find(|e| e.handle.uuid() == id) {
+                ended.store.get_or_insert(evts);
+            }
+        }
+        let ended = self
+            .ended_tracks
+            .iter_mut()
+            .map(|ended| EndedTrack {
+                handle: ended.handle.clone(),
+                state: ended.state.clone(),
+                store: ended.store.take(),
+            })
+            .collect();
 
-        Ok(())
+        match self
+            .interconnect
+            .events
+            .send(EventMessage::Resync(tracks, ended))
+        {
+            Ok(()) => Ok(()),
+            Err(SendError(msg)) => {
+                // Keep the handlers for the next attempt.
+                if let EventMessage::Resync(tracks, ended) = msg {
+                    for (evts, _, handle) in tracks {
+                        self.unsent_track_events.push((handle.uuid(), evts));
+                    }
+                    for sent in ended {
+                        let Some(evts) = sent.store else { continue };
+                        if let Some(kept) = self
+                            .ended_tracks
+                            .iter_mut()
+                            .find(|e| e.handle.uuid() == sent.handle.uuid())
+                        {
+                            kept.store = Some(evts);
+                        }
+                    }
+                }
+                Err(Error::InterconnectFailure(Recipient::Event))
+            },
+        }
+    }
+
+    /// Local patch: remembers a track removed once it ended (`ended_tracks`).
+    fn remember_ended(&mut self, handle: TrackHandle, state: TrackState) {
+        if self.ended_tracks.len() == ENDED_TRACKS_KEPT {
+            self.ended_tracks.pop_front();
+        }
+        self.ended_tracks.push_back(EndedTrack {
+            handle,
+            state,
+            store: None,
+        });
     }
 
     #[inline]
@@ -539,10 +599,13 @@ impl Mixer {
             if track.playing.is_done() {
                 let p_state = track.playing.clone();
                 let to_drop = self.tracks.swap_remove(i);
+                // Local patch: kept in case the event task does not get the change below.
+                let final_state = to_drop.state();
                 self.disposer
                     .dispose(DisposalMessage::Track(Box::new(to_drop)));
 
                 let to_drop = self.track_handles.swap_remove(i);
+                self.remember_ended(to_drop.clone(), final_state);
                 self.disposer.dispose(DisposalMessage::Handle(to_drop));
 
                 self.fire_event(EventMessage::ChangeState(
@@ -1181,9 +1244,10 @@ mod rebuild_tests {
         let mut packet = [0u8; VOICE_PACKET_MAX];
         mixer.handle_message(MixerMessage::ReplaceInterconnect(interconnect), &mut packet);
 
-        let Ok(EventMessage::AddTrack(mut store, _, _)) = events_rx.try_recv() else {
-            panic!("the track was not re-added");
+        let Ok(EventMessage::Resync(mut tracks, _)) = events_rx.try_recv() else {
+            panic!("the track list was not resent");
         };
+        let (mut store, _, _) = tracks.pop().expect("the track was not re-added");
         rt.block_on(store.process_untimed(
             Duration::ZERO,
             TrackEvent::End.into(),
@@ -1376,5 +1440,166 @@ mod seek_tests {
             Err(ControlError::Play(PlayError::Seek(_)))
         ));
         assert_eq!(mixer.tracks[0].input.ready_state(), ReadyState::Playable);
+    }
+}
+
+// Local patch: track events are not lost while the event task recovers from a panic or is
+// restarted after it died.
+#[cfg(test)]
+mod event_task_recovery_tests {
+    use super::*;
+    use crate::{
+        events::{Event, EventContext, EventData, EventHandler, TrackEvent},
+        tracks::Track,
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::runtime::Runtime;
+
+    /// Rounds of the simulated driver before a test gives up.
+    const MAX_ROUNDS: usize = 500;
+    /// Pause between rounds, for the event task to run.
+    const ROUND_WAIT: Duration = Duration::from_millis(10);
+    /// Rounds run after the event fired, to see that it does not fire again.
+    const SETTLE_ROUNDS: usize = 20;
+    /// A track index the event task does not have: handling it panics the event task.
+    const ILLEGAL_INDEX: usize = 99;
+
+    struct Counter(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl EventHandler for Counter {
+        async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+    }
+
+    /// A mock mixer with a real event task, and the driver core's view of its interconnect.
+    struct Harness {
+        rt: Runtime,
+        mixer: Mixer,
+        core_rx: Receiver<CoreMessage>,
+        core: Interconnect,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let rt = Runtime::new().unwrap();
+            let (mixer, listeners) = Mixer::mock(rt.handle().clone(), false);
+            let (core_rx, event_rx) = (listeners.0, listeners.1);
+            let shared = mixer.interconnect.global_events.clone();
+            let mixer_tx = mixer.interconnect.mixer.downgrade();
+            rt.spawn(super::super::events::runner(
+                event_rx, shared, mixer_tx, false,
+            ));
+            let core = mixer.interconnect.clone();
+
+            Self {
+                rt,
+                mixer,
+                core_rx,
+                core,
+            }
+        }
+
+        /// Adds a track whose `End` handler counts into `calls`.
+        fn add_counted_track(&mut self, calls: &Arc<AtomicUsize>) -> TrackHandle {
+            let input: Input = vec![0u8; 16].into();
+            let mut track = Track::from(input);
+            track.events.add_event(
+                EventData::new(Event::Track(TrackEvent::End), Counter(calls.clone())),
+                Duration::ZERO,
+            );
+            let (handle, ctx) = track.into_context();
+            // A failed send is recovered by the rebuild, as in the driver.
+            drop(self.mixer.add_track(ctx));
+            handle
+        }
+
+        /// Sends a message the event task cannot handle, so that it panics.
+        fn break_event_task(&self) {
+            drop(
+                self.mixer
+                    .interconnect
+                    .events
+                    .send(EventMessage::ChangeState(
+                        ILLEGAL_INDEX,
+                        TrackStateChange::Volume(1.0),
+                    )),
+            );
+        }
+
+        /// Plays the driver's core and scheduler: restarts the event task when asked to,
+        /// hands the mixer its messages and runs its per-tick work, until `done` holds.
+        fn drive_until(&mut self, rounds: usize, done: impl Fn() -> bool) -> bool {
+            let _enter = self.rt.enter();
+            let mut packet = [0u8; VOICE_PACKET_MAX];
+            for _ in 0..rounds {
+                if done() {
+                    return true;
+                }
+                while let Ok(msg) = self.core_rx.try_recv() {
+                    if matches!(msg, CoreMessage::RebuildInterconnect) {
+                        self.core.restart_volatile_internals();
+                    }
+                }
+                while let Ok(msg) = self.mixer.mix_rx.try_recv() {
+                    let (events_failure, _, _) = self.mixer.handle_message(msg, &mut packet);
+                    drop(self.mixer.do_rebuilds(events_failure, false));
+                }
+                let events_failure = self.mixer.audio_commands_events().is_err();
+                drop(self.mixer.do_rebuilds(events_failure, false));
+                std::thread::sleep(ROUND_WAIT);
+            }
+            done()
+        }
+
+        /// Runs the simulated driver until `calls` is 1, then a while longer, and returns
+        /// the final count.
+        fn end_count(&mut self, calls: &Arc<AtomicUsize>) -> usize {
+            self.drive_until(MAX_ROUNDS, || calls.load(Ordering::SeqCst) >= 1);
+            self.drive_until(SETTLE_ROUNDS, || false);
+            calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn track_ended_after_event_task_panicked_fires_end() {
+        let mut harness = Harness::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handle = harness.add_counted_track(&calls);
+        harness.break_event_task();
+        handle.stop().unwrap();
+
+        assert_eq!(harness.end_count(&calls), 1);
+    }
+
+    #[test]
+    fn track_added_behind_a_panicking_message_fires_end() {
+        let mut harness = Harness::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        harness.break_event_task();
+        let handle = harness.add_counted_track(&calls);
+        handle.stop().unwrap();
+
+        assert_eq!(harness.end_count(&calls), 1);
+    }
+
+    #[test]
+    fn track_ended_while_event_task_restarts_fires_end() {
+        let mut harness = Harness::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handle = harness.add_counted_track(&calls);
+        // The task exits without a panic, so the driver restarts it.
+        harness
+            .mixer
+            .interconnect
+            .events
+            .send(EventMessage::Poison)
+            .unwrap();
+        handle.stop().unwrap();
+
+        assert_eq!(harness.end_count(&calls), 1);
     }
 }

@@ -51,9 +51,10 @@ fn start_internals(
     let global_events = Arc::default();
 
     let task_global_events = Arc::clone(&global_events);
+    let task_mixer = mix_tx.downgrade();
     spawn(async move {
         trace!("Event processor started.");
-        events::runner(evt_rx, task_global_events).await;
+        events::runner(evt_rx, task_global_events, task_mixer, false).await;
         trace!("Event processor finished.");
     });
 
