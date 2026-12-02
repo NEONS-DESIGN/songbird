@@ -1555,6 +1555,25 @@ mod event_task_recovery_tests {
             done()
         }
 
+        /// Stops the track and runs the mixer's per-tick work once, before it handles any
+        /// message (such as a request to resend its list), so that the track has ended and
+        /// been removed before the list is resent. Its end can then only come from the
+        /// mixer's record of ended tracks (`EndedTrack`), not from the change of mode.
+        fn stop_before_resync(&mut self, handle: &TrackHandle) {
+            handle.stop().unwrap();
+            let events_failure = self.mixer.audio_commands_events().is_err();
+            drop(self.mixer.do_rebuilds(events_failure, false));
+
+            assert!(self.mixer.tracks.is_empty(), "the stop was not handled");
+            assert!(
+                self.mixer
+                    .ended_tracks
+                    .iter()
+                    .any(|ended| ended.handle.uuid() == handle.uuid()),
+                "the ended track was not remembered"
+            );
+        }
+
         /// Runs the simulated driver until `calls` is 1, then a while longer, and returns
         /// the final count.
         fn end_count(&mut self, calls: &Arc<AtomicUsize>) -> usize {
@@ -1570,7 +1589,7 @@ mod event_task_recovery_tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let handle = harness.add_counted_track(&calls);
         harness.break_event_task();
-        handle.stop().unwrap();
+        harness.stop_before_resync(&handle);
 
         assert_eq!(harness.end_count(&calls), 1);
     }
@@ -1581,7 +1600,7 @@ mod event_task_recovery_tests {
         let calls = Arc::new(AtomicUsize::new(0));
         harness.break_event_task();
         let handle = harness.add_counted_track(&calls);
-        handle.stop().unwrap();
+        harness.stop_before_resync(&handle);
 
         assert_eq!(harness.end_count(&calls), 1);
     }
@@ -1598,7 +1617,7 @@ mod event_task_recovery_tests {
             .events
             .send(EventMessage::Poison)
             .unwrap();
-        handle.stop().unwrap();
+        harness.stop_before_resync(&handle);
 
         assert_eq!(harness.end_count(&calls), 1);
     }

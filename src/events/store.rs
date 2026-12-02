@@ -224,15 +224,29 @@ impl GlobalEvents {
             }
         }
 
-        for (evt, indices) in &self.awaiting_tick {
-            let untimed = (*evt).into();
+        // Local patch: each event is taken off `awaiting_tick` once fired, and all its
+        // indices are checked before any is fired. A panic on an index out of step then
+        // leaves exactly the events not fired yet waiting, for a recovering event task
+        // (upstream cleared them only at the end, so events already fired stayed waiting).
+        let waiting: Vec<TrackEvent> = self.awaiting_tick.keys().copied().collect();
+        for evt in waiting {
+            let indices = match self.awaiting_tick.get(&evt) {
+                Some(indices) if !indices.is_empty() => indices.clone(),
+                _ => continue,
+            };
+            let untimed = evt.into();
 
-            if !indices.is_empty() {
-                info!("Firing {:?} for {:?}", evt, indices);
+            for &i in &indices {
+                assert!(
+                    i < events.len() && i < states.len() && i < handles.len(),
+                    "Missing track index {i} for Tick (untimed)."
+                );
             }
 
+            info!("Firing {:?} for {:?}", evt, indices);
+
             // Local untimed track events.
-            for &i in indices {
+            for &i in &indices {
                 let event_store = events
                     .get_mut(i)
                     .expect("Missing store index for Tick (local untimed).");
@@ -272,11 +286,10 @@ impl GlobalEvents {
                     .process_untimed(self.time, untimed, EventContext::Track(&global_ctx[..]))
                     .await;
             }
-        }
 
-        // Now drain vecs.
-        for indices in self.awaiting_tick.values_mut() {
-            indices.clear();
+            if let Some(fired) = self.awaiting_tick.get_mut(&evt) {
+                fired.clear();
+            }
         }
     }
 }

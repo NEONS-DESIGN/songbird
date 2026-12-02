@@ -143,20 +143,24 @@ impl Recovery {
 
         for ended in ended {
             let id = ended.handle.uuid();
-            // A track whose end already fired is no longer known, and has no handlers here.
-            let store = self
-                .take_orphan(id)
-                .map(|orphan| orphan.store)
-                .or(ended.store);
-            self.take_pending(id);
-            if let Some(mut store) = store {
+            let pending = self.take_pending(id);
+            // A track whose end fired and which was then dropped is no longer known, and has
+            // no handlers here. One the task knew has ended may only have part of it left.
+            let (store, events) = match self.take_orphan(id) {
+                Some(orphan) => {
+                    let events = unfired_end(&orphan.state, &ended.state.playing, &pending);
+                    (Some(orphan.store), events)
+                },
+                None => (ended.store, end_events(&ended.state.playing)),
+            };
+            if let (Some(mut store), false) = (store, events.is_empty()) {
                 info!("Firing the end of a track which ended while events were lost.");
                 fire_now(
                     &mut task.global,
                     &mut store,
                     &ended.state,
                     &ended.handle,
-                    &end_events(&ended.state.playing),
+                    &events,
                 )
                 .await;
             }
@@ -165,14 +169,18 @@ impl Recovery {
         // Tracks the mixer no longer has, without a record of their end (e.g. replaced).
         for mut orphan in std::mem::take(&mut self.orphans) {
             if orphan.state.playing.is_done() {
-                fire_now(
-                    &mut task.global,
-                    &mut orphan.store,
-                    &orphan.state,
-                    &orphan.handle,
-                    &end_events(&orphan.state.playing),
-                )
-                .await;
+                let pending = self.take_pending(orphan.handle.uuid());
+                let events = unfired_end(&orphan.state, &orphan.state.playing, &pending);
+                if !events.is_empty() {
+                    fire_now(
+                        &mut task.global,
+                        &mut orphan.store,
+                        &orphan.state,
+                        &orphan.handle,
+                        &events,
+                    )
+                    .await;
+                }
             } else {
                 debug!("Dropping the handlers of a track the mixer no longer has.");
             }
@@ -180,6 +188,23 @@ impl Recovery {
 
         self.clear();
         self.resyncing = false;
+    }
+}
+
+/// Local patch: the end events still to fire for a track the event task knew, which ended.
+///
+/// If the task had not seen the end (`known` is not done), all the events of the final mode
+/// (`last`). If it had, the tick fired them, except those still waiting for one (`pending`):
+/// a tick takes each event off the waiting list once it fired, so firing those alone fires
+/// each end once.
+fn unfired_end(known: &TrackState, last: &PlayMode, pending: &[TrackEvent]) -> Vec<TrackEvent> {
+    if known.playing.is_done() {
+        end_events(&known.playing)
+            .into_iter()
+            .filter(|event| pending.contains(event))
+            .collect()
+    } else {
+        end_events(last)
     }
 }
 
@@ -687,6 +712,76 @@ mod tests {
         second.await.unwrap();
 
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// Runs a task whose only track has ended and waits for its tick with `awaiting`, on a
+    /// list in which a later index is out of step, so that the tick panics. The mixer then
+    /// resends its list, which remembers the track as ended. Returns how often `End` fired.
+    async fn end_count_after_panicking_tick(awaiting: &[(TrackEvent, &[usize])]) -> usize {
+        let shared = Arc::<AsyncMutex<EventTaskState>>::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handle = new_handle();
+        let ended = TrackState {
+            playing: PlayMode::End,
+            ..TrackState::default()
+        };
+        {
+            let mut task = shared.lock().await;
+            task.events.push(counted_end(&calls));
+            task.states.push(ended.clone());
+            task.handles.push(handle.clone());
+            for (event, indices) in awaiting {
+                task.global.awaiting_tick.insert(*event, indices.to_vec());
+            }
+        }
+        let (_mixer, weak, mixer_rx) = mixer();
+
+        let (tx, rx) = flume::unbounded();
+        let task = tokio::spawn(runner(rx, shared, weak, false));
+        tx.send(EventMessage::Tick).unwrap();
+        assert!(matches!(
+            mixer_rx.recv_async().await,
+            Ok(MixerMessage::ResyncEvents)
+        ));
+        tx.send(EventMessage::Resync(
+            vec![],
+            vec![EndedTrack {
+                handle,
+                state: ended,
+                store: None,
+            }],
+        ))
+        .unwrap();
+        tx.send(EventMessage::Poison).unwrap();
+        task.await.unwrap();
+
+        calls.load(Ordering::Relaxed)
+    }
+
+    /// An index the task's track list does not have.
+    const OUT_OF_STEP: usize = 5;
+
+    // Local patch: a tick which panics part way does not leave an end it already fired
+    // waiting, to be fired again from the mixer's record of the ended track.
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn end_fired_before_a_panicking_tick_is_not_fired_again() {
+        // The end of track 0 is handled before the panic on the next index.
+        let count = end_count_after_panicking_tick(&[(TrackEvent::End, &[0, OUT_OF_STEP])]).await;
+        assert_eq!(count, 1);
+    }
+
+    // Local patch: as above, with the out-of-step index on another event, whichever event
+    // the tick handles first.
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn end_waiting_with_an_out_of_step_event_fires_once() {
+        let count = end_count_after_panicking_tick(&[
+            (TrackEvent::End, &[0]),
+            (TrackEvent::Play, &[OUT_OF_STEP]),
+        ])
+        .await;
+        assert_eq!(count, 1);
     }
 
     // Local patch: a resent list fires the changes the task missed, once each.
